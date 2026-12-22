@@ -365,7 +365,10 @@ static const px *playlist_art(int pl, int size)
 {
     static px grid32[32 * 32], grid76[76 * 76], grey[76 * 76];
     static int grid76_of = -1;
-    int albums[4], n = playlist_albums(pl, albums), i;
+    int albums[4], n, i;
+    if (lib_playlist(pl)->art != NO_ART)
+        return size == 32 ? lib_playlist_thumb(pl) : lib_playlist_art(pl, size);
+    n = playlist_albums(pl, albums);
     if (n == 0) {
         for (i = 0; i < 76 * 76; i++)
             grey[i] = RGB(0x363A41);
@@ -441,9 +444,10 @@ static void draw_menu(struct canvas *c, struct view *v, int xo, long now, bool *
         title = lib_str(s->title);
         sub = lib_str(s->artist);
     } else if (v->sel == M_PLAYLISTS) {
-        if (lib_playlist_count() > 0)
+        if (lib_playlist_count() > 0 && lib_playlist(0)->art == NO_ART)
             n_pl = playlist_albums(0, pl_albums);
-        tint = n_pl ? tint_of(pl_albums[0]) : px_mix(C_ACCENT, C_BLACK, 90);
+        tint = lib_playlist_count() > 0 && lib_playlist(0)->art != NO_ART ? lib_playlist(0)->tint
+             : n_pl ? tint_of(pl_albums[0]) : px_mix(C_ACCENT, C_BLACK, 90);
         snprintf(subbuf, sizeof(subbuf), "%d playlists", lib_playlist_count() + 2);
         sub = subbuf;
     } else if (v->sel == M_SETTINGS) {
@@ -464,7 +468,9 @@ static void draw_menu(struct canvas *c, struct view *v, int xo, long now, bool *
     pane_background(c, rx, 0, SCREEN_W - MENU_W, SCREEN_H, tint);
     gfx_fill_alpha(c, rx, 0, 1, SCREEN_H, C_WHITE, 13);
     if (v->sel == M_PLAYLISTS) {
-        if (n_pl == 4) {
+        if (lib_playlist_count() > 0 && lib_playlist(0)->art != NO_ART)
+            art_with_shadow(c, rx + 17, 36, lib_playlist_art(0, 116), 116, 10);
+        else if (n_pl == 4) {
             for (i = 0; i < 4; i++)
                 blit_crop(c, rx + 15 + (i % 2) * 62, 34 + (i / 2) * 62, lib_art76(pl_albums[i]), 76, 58, 58, 6);
         } else
@@ -625,6 +631,7 @@ static int draw_coll(struct canvas *c, struct view *v, int xo, long now, bool *r
             snprintf(meta, sizeof(meta), n == 1 ? "%d song · %ld min" : "%d songs · %ld min", n, (total + 30) / 60);
         title = v->arg >= 0 ? lib_str(lib_playlist(v->arg)->name) : v->arg == PL_ONTHEGO ? "On-The-Go" : "Favorites";
         tint = v->arg < 0 ? px_mix(C_ACCENT, C_BLACK, 90)
+             : lib_playlist(v->arg)->art != NO_ART ? lib_playlist(v->arg)->tint
              : playlist_albums(v->arg, first) ? tint_of(first[0]) : RGB(0x363A41);
         art = v->arg >= 0 ? playlist_art(v->arg, 76) : badge_art(v->arg == PL_ONTHEGO ? B_ONTHEGO : B_FAVORITES, 76);
     }

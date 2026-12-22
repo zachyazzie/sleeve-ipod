@@ -43,7 +43,10 @@ struct lib_song {
 
 struct lib_playlist {
     uint32_t name, first, n_songs;
+    uint16_t art, tint;
 };
+
+#define NO_ART 0xFFFF
 
 bool lib_load(void);
 int lib_album_count(void);
@@ -74,5 +77,7 @@ const px *lib_blur(int album);
 const px *lib_art76(int album);
 const px *lib_art116(int album);
 const px *lib_art152(int album);
+const px *lib_playlist_thumb(int pl);
+const px *lib_playlist_art(int pl, int size);
 
 #endif
