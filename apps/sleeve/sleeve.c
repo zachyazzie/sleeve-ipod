@@ -87,6 +87,11 @@ static int streak;
 static long last_step, letter_until, volume_until;
 static char letter[2];
 
+static bool np_opts;
+static int opt_sel;
+static long opts_until;
+#define OPTS_TICKS 500
+
 static px np_bg[SCREEN_W * SCREEN_H];
 static int np_bg_album = -1;
 
@@ -154,6 +159,33 @@ static void play_glyph(struct canvas *c, int x, int y, int h, px color)
         int w = (j < h / 2 ? j : h - 1 - j) * 2 + 1;
         gfx_fill(c, x, y + j, w > h ? h : w, 1, color);
     }
+}
+
+static void heart(struct canvas *c, int x, int y, px color)
+{
+    static unsigned char mask[10 * 11];
+    static bool ready;
+    if (!ready) {
+        int i, j, sx, sy;
+        for (j = 0; j < 10; j++) {
+            for (i = 0; i < 11; i++) {
+                int hits = 0;
+                for (sy = 0; sy < 4; sy++) {
+                    for (sx = 0; sx < 4; sx++) {
+                        int qx = (i * 4 + sx) * 2 + 1, qy = (j * 4 + sy) * 2 + 1;
+                        int l = (qx - 24) * (qx - 24) + (qy - 24) * (qy - 24);
+                        int r = (qx - 64) * (qx - 64) + (qy - 24) * (qy - 24);
+                        bool tri = qy >= 28 && qy <= 78 && qx >= 4 + (qy - 28) * 40 / 50 && qx <= 84 - (qy - 28) * 40 / 50;
+                        if (l <= 20 * 20 || r <= 20 * 20 || tri)
+                            hits++;
+                    }
+                }
+                mask[j * 11 + i] = hits >= 16 ? 255 : hits * 16;
+            }
+        }
+        ready = true;
+    }
+    gfx_alpha_mask(c, x, y, mask, 11, 10, 11, color, 255);
 }
 
 static void art_with_shadow(struct canvas *c, int x, int y, const px *art, int size, int r)
@@ -424,7 +456,8 @@ static void draw_now(struct canvas *c, int xo)
 {
     int song = player_song(), next = player_next_song();
     const struct lib_song *s;
-    char el[12], rem[13], pos[24], upnext[160];
+    char el[12], rem[13], pos[48], upnext[160];
+    int i;
     long elapsed, length;
 
     if (song < 0) {
@@ -438,13 +471,34 @@ static void draw_now(struct canvas *c, int xo)
     gfx_blit(c, xo, 0, np_bg, SCREEN_W, SCREEN_H);
     art_with_shadow(c, xo + 14, 34, lib_art116(s->album), 116, 10);
 
-    snprintf(pos, sizeof(pos), "%d of %d", player_position() + 1, player_queue_length());
-    font_draw(c, &font_small, xo + 144, 48, pos, RGB(0xB4B6BB), 0);
+    snprintf(pos, sizeof(pos), "%d of %d%s%s", player_position() + 1, player_queue_length(),
+             player_shuffled() ? " · Shuffle" : "",
+             player_repeat() == 1 ? " · Repeat" : player_repeat() == 2 ? " · Repeat One" : "");
+    i = font_draw(c, &font_small, xo + 144, 48, pos, RGB(0xB4B6BB), 164);
+    if (lib_starred(song))
+        heart(c, i + 6, 39, C_ACCENT);
     font_draw(c, &font_np, xo + 144, 70, lib_str(s->title), C_WHITE, 164);
     font_draw(c, &font_title, xo + 144, 89, lib_str(s->artist), RGB(0xE6E7E9), 164);
     font_draw(c, &font_sub, xo + 144, 105, lib_str(lib_album(s->album)->title), RGB(0xB4B6BB), 164);
 
-    if (TIME_BEFORE(current_tick, volume_until)) {
+    if (np_opts) {
+        static const char *const repeat_labels[] = { "Repeat", "Repeat All", "Repeat One" };
+        const char *labels[3];
+        bool on[3];
+        labels[0] = "Shuffle";
+        on[0] = player_shuffled();
+        labels[1] = repeat_labels[player_repeat()];
+        on[1] = player_repeat() != 0;
+        labels[2] = lib_starred(song) ? "Favorited" : "Favorite";
+        on[2] = lib_starred(song);
+        for (i = 0; i < 3; i++) {
+            int x = xo + 14 + i * 99;
+            if (i == opt_sel)
+                gfx_round_rect(c, x - 2, 158, 98, 32, 16, C_WHITE, 255);
+            gfx_round_rect(c, x, 160, 94, 28, 14, on[i] ? C_ACCENT : RGB(0x2A2B30), 255);
+            font_draw_centered(c, &font_title, x + 47, 179, labels[i], C_WHITE, 86);
+        }
+    } else if (TIME_BEFORE(current_tick, volume_until)) {
         int lo = sound_min(SOUND_VOLUME), hi = sound_max(SOUND_VOLUME);
         int pct = hi > lo ? (global_status.volume - lo) * 100 / (hi - lo) : 0;
         font_draw(c, &font_small, xo + 14, 172, "VOL", RGB(0xB4B6BB), 0);
@@ -503,6 +557,8 @@ static bool render(long now)
     const char *title = "Sleeve";
     bool solid = true;
 
+    if (np_opts && (top->kind != V_NOW || TIME_AFTER(now, opts_until)))
+        np_opts = false;
     for (i = 0; i < visible; i++) {
         struct view *v = &stack[i];
         int xo = i * SCREEN_W - pos / 16;
@@ -573,6 +629,15 @@ static void step(int d, long now)
     struct view *v = &stack[depth - 1];
     int sel, y, h, scroll = v->scroll, mag = 1;
 
+    if (v->kind == V_NOW && np_opts) {
+        opt_sel += d;
+        if (opt_sel < 0)
+            opt_sel = 0;
+        if (opt_sel > 2)
+            opt_sel = 2;
+        opts_until = now + OPTS_TICKS;
+        return;
+    }
     if (v->kind == V_NOW) {
         adjust_volume(d);
         volume_until = now + VOLUME_TICKS;
@@ -683,6 +748,17 @@ static void select_item(long now)
         for (i = 0; i < n; i++)
             song_tmp[i] = lib_song_by_title(i);
         play_and_show(n, v->sel, false, now);
+    } else if (v->kind == V_NOW && player_song() >= 0) {
+        if (!np_opts) {
+            np_opts = true;
+            opt_sel = 0;
+        } else if (opt_sel == 0)
+            player_set_shuffle(!player_shuffled());
+        else if (opt_sel == 1)
+            player_cycle_repeat();
+        else
+            lib_set_starred(player_song(), !lib_starred(player_song()));
+        opts_until = now + OPTS_TICKS;
     } else if (v->kind == V_ALBUM) {
         const struct lib_album *a = lib_album(v->arg);
         for (i = 0; i < a->n_songs; i++)
@@ -714,8 +790,12 @@ static void handle(long btn, long now)
         return;
     if (btn & BUTTON_SELECT)
         select_item(now);
-    else if (btn & BUTTON_MENU)
-        pop(now);
+    else if (btn & BUTTON_MENU) {
+        if (np_opts)
+            np_opts = false;
+        else
+            pop(now);
+    }
     else if (btn & BUTTON_PLAY)
         player_toggle();
     else if (btn & BUTTON_LEFT)

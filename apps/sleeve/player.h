@@ -32,5 +32,9 @@ long player_length_ms(void);
 void player_toggle(void);
 void player_next(void);
 void player_prev(void);
+bool player_shuffled(void);
+void player_set_shuffle(bool on);
+int player_repeat(void);
+void player_cycle_repeat(void);
 
 #endif

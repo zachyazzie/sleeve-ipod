@@ -20,45 +20,106 @@
 #include "audio.h"
 #include "playlist.h"
 #include "metadata.h"
+#include "settings.h"
 #include "sleeve/library.h"
 #include "sleeve/player.h"
 
 #define MAX_QUEUE 8192
 
 static int queue[MAX_QUEUE];
+static int orig[MAX_QUEUE];
 static int q_len;
+static bool shuffled;
+
+static void shuffle_tail(int from)
+{
+    static unsigned long seed;
+    int i;
+    seed += current_tick * 2654435761u + 1;
+    for (i = q_len - 1; i > from; i--) {
+        int j, t;
+        seed = seed * 1103515245u + 12345u;
+        j = from + (int)((seed >> 8) % (unsigned long)(i - from + 1));
+        t = queue[i];
+        queue[i] = queue[j];
+        queue[j] = t;
+    }
+}
+
+static void load_queue(int start, unsigned long elapsed)
+{
+    int i;
+    if (playlist_create(SLEEVE_DIR, NULL) < 0)
+        return;
+    for (i = 0; i < q_len; i++)
+        playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_INSERT_LAST, false, false);
+    playlist_sync(NULL);
+    playlist_start(start, elapsed, 0);
+}
 
 void player_play(const int *songs, int n, int start, bool shuffle)
 {
-    int i;
+    int i, first;
     if (n <= 0)
         return;
     if (n > MAX_QUEUE)
         n = MAX_QUEUE;
     for (i = 0; i < n; i++)
-        queue[i] = songs[i];
+        orig[i] = queue[i] = songs[i];
+    q_len = n;
+    shuffled = shuffle;
     if (shuffle) {
-        unsigned long seed = current_tick * 2654435761u;
-        int first = queue[start];
+        first = queue[start];
         queue[start] = queue[0];
         queue[0] = first;
-        for (i = n - 1; i > 1; i--) {
-            int j, t;
-            seed = seed * 1103515245u + 12345u;
-            j = 1 + (int)((seed >> 8) % (unsigned long)i);
-            t = queue[i];
-            queue[i] = queue[j];
-            queue[j] = t;
-        }
+        shuffle_tail(1);
         start = 0;
     }
-    q_len = n;
-    if (playlist_create(SLEEVE_DIR, NULL) < 0)
+    load_queue(start, 0);
+}
+
+bool player_shuffled(void)
+{
+    return shuffled;
+}
+
+void player_set_shuffle(bool on)
+{
+    int i, cur = player_song(), start = 0;
+    unsigned long elapsed = player_elapsed_ms();
+    if (cur < 0 || on == shuffled)
         return;
-    for (i = 0; i < n; i++)
-        playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_INSERT_LAST, false, false);
-    playlist_sync(NULL);
-    playlist_start(start, 0, 0);
+    shuffled = on;
+    if (on) {
+        queue[0] = cur;
+        for (i = 0, start = 1; i < q_len; i++)
+            if (orig[i] != cur)
+                queue[start++] = orig[i];
+        shuffle_tail(1);
+        start = 0;
+    } else {
+        for (i = 0; i < q_len; i++) {
+            queue[i] = orig[i];
+            if (orig[i] == cur)
+                start = i;
+        }
+    }
+    load_queue(start, elapsed);
+}
+
+int player_repeat(void)
+{
+    int m = global_settings.repeat_mode;
+    return m == REPEAT_ALL ? 1 : m == REPEAT_ONE ? 2 : 0;
+}
+
+void player_cycle_repeat(void)
+{
+    int m = global_settings.repeat_mode;
+    global_settings.repeat_mode = m == REPEAT_OFF ? REPEAT_ALL : m == REPEAT_ALL ? REPEAT_ONE : REPEAT_OFF;
+    settings_save();
+    if (audio_status() & AUDIO_STATUS_PLAY)
+        audio_flush_and_reload_tracks();
 }
 
 bool player_active(void)

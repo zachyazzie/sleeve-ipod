@@ -152,6 +152,8 @@ def main():
     covers = os.path.join(root, ".covers")
     os.makedirs(music, exist_ok=True)
     os.makedirs(covers, exist_ok=True)
+    send_favorites(api, os.path.join(root, "favorites.log"))
+    starred = {s["id"] for s in api.call("getStarred2").get("starred2", {}).get("song", [])}
     manifest_path = os.path.join(root, "manifest.json")
     manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {"albums": {}}
 
@@ -182,8 +184,26 @@ def main():
         manifest["albums"][album["id"]] = entry
         print(f"copied {entry['artist']} — {entry['title']} ({len(entry['songs'])} songs)")
 
+    for entry in manifest["albums"].values():
+        for song in entry["songs"]:
+            song["starred"] = song["id"] in starred
     json.dump(manifest, open(manifest_path, "w"), indent=1, ensure_ascii=False)
     write_packs(root, manifest)
+
+
+def send_favorites(api, log_path):
+    if not os.path.exists(log_path):
+        return
+    final = {}
+    for line in open(log_path, encoding="utf-8"):
+        line = line.strip()
+        if len(line) > 1 and line[0] in "+-":
+            final[line[1:]] = line[0] == "+"
+    for song_id, on in final.items():
+        api.call("star" if on else "unstar", id=song_id)
+    os.remove(log_path)
+    if final:
+        print(f"favorites: sent {len(final)} change(s) to the server")
 
 
 def write_packs(root, manifest):
@@ -220,7 +240,8 @@ def write_packs(root, manifest):
             for song in a["songs"]:
                 songs_flat.append(song)
                 song_recs.append(struct.pack("<IIIHHBBH", s(song["title"]), s(song["artist"]), s(song["path"]), i,
-                                             min(song["duration"], 65535), min(song["track"], 255), min(song["disc"], 255), 0))
+                                             min(song["duration"], 65535), min(song["track"], 255), min(song["disc"], 255),
+                                             1 if song.get("starred") else 0))
 
     album_order = sorted(range(len(albums)), key=lambda i: sort_key(albums[i]["title"]))
     song_order = sorted(range(len(songs_flat)), key=lambda i: sort_key(songs_flat[i]["title"]))

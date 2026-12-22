@@ -36,8 +36,10 @@ struct lib_song {
     uint32_t title, artist, path;
     uint16_t album, duration;
     uint8_t track, disc;
-    uint16_t pad;
+    uint16_t flags;
 };
+
+#define SONG_STARRED 1
 
 bool lib_load(void);
 int lib_album_count(void);
@@ -49,6 +51,9 @@ const char *lib_str(uint32_t off);
 const char *lib_artist(int i);
 int lib_album_by_title(int k);
 int lib_song_by_title(int k);
+
+bool lib_starred(int song);
+void lib_set_starred(int song, bool on);
 
 const px *lib_thumb(int album);
 const px *lib_blur(int album);

@@ -17,6 +17,7 @@
  ****************************************************************************/
 #include <string.h>
 #include "file.h"
+#include "misc.h"
 #include "sleeve/library.h"
 
 #define LIB_MAX_BYTES (2 * 1024 * 1024)
@@ -37,7 +38,7 @@ struct lib_header {
 static uint32_t lib_buf[LIB_MAX_BYTES / 4];
 static const struct lib_header *hdr;
 static const struct lib_album *albums;
-static const struct lib_song *songs;
+static struct lib_song *songs;
 static const uint32_t *artists, *album_order, *song_order;
 static const char *strings;
 
@@ -57,6 +58,73 @@ static px blank76[T76], blank116[T116];
 static bool read_at(int fd, long off, void *dst, long len)
 {
     return lseek(fd, off, SEEK_SET) == off && read(fd, dst, len) == len;
+}
+
+#define FAVORITES_LOG SLEEVE_DIR "/favorites.log"
+
+static int song_id(int song, char *buf, int size)
+{
+    const char *path = lib_str(songs[song].path), *slash = strrchr(path, '/'), *dot;
+    int n;
+    slash = slash ? slash + 1 : path;
+    dot = strrchr(slash, '.');
+    n = dot ? (int)(dot - slash) : (int)strlen(slash);
+    if (n >= size)
+        n = size - 1;
+    memcpy(buf, slash, n);
+    buf[n] = 0;
+    return n;
+}
+
+static void apply_favorite(const char *id, bool on)
+{
+    char buf[64];
+    int i;
+    for (i = 0; i < (int)hdr->n_songs; i++) {
+        song_id(i, buf, sizeof(buf));
+        if (!strcmp(buf, id)) {
+            if (on)
+                songs[i].flags |= SONG_STARRED;
+            else
+                songs[i].flags &= ~SONG_STARRED;
+        }
+    }
+}
+
+static void replay_favorites(void)
+{
+    char line[80];
+    int fd = open(FAVORITES_LOG, O_RDONLY), n;
+    if (fd < 0)
+        return;
+    while ((n = read_line(fd, line, sizeof(line))) > 0) {
+        if ((line[0] == '+' || line[0] == '-') && line[1])
+            apply_favorite(line + 1, line[0] == '+');
+    }
+    close(fd);
+}
+
+bool lib_starred(int song)
+{
+    return (songs[song].flags & SONG_STARRED) != 0;
+}
+
+void lib_set_starred(int song, bool on)
+{
+    char id[64];
+    int fd;
+    if (on == lib_starred(song))
+        return;
+    if (on)
+        songs[song].flags |= SONG_STARRED;
+    else
+        songs[song].flags &= ~SONG_STARRED;
+    song_id(song, id, sizeof(id));
+    fd = open(FAVORITES_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        fdprintf(fd, "%c%s\n", on ? '+' : '-', id);
+        close(fd);
+    }
 }
 
 bool lib_load(void)
@@ -82,7 +150,7 @@ bool lib_load(void)
     }
     base = (const char *)lib_buf;
     albums = (const struct lib_album *)(base + sizeof(*hdr));
-    songs = (const struct lib_song *)(albums + hdr->n_albums);
+    songs = (struct lib_song *)(albums + hdr->n_albums);
     artists = (const uint32_t *)(songs + hdr->n_songs);
     album_order = artists + hdr->n_artists;
     song_order = album_order + hdr->n_albums;
@@ -101,6 +169,7 @@ bool lib_load(void)
         close(fd);
     for (i = 0; i < ART_CACHE; i++)
         cache[i].album = -1;
+    replay_favorites();
     return true;
 }
 
