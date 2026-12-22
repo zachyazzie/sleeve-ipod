@@ -16,21 +16,28 @@
  *
  ****************************************************************************/
 #include <string.h>
+#include <stdio.h>
 #include "config.h"
 #include "kernel.h"
 #include "button.h"
 #include "lcd.h"
 #include "powermgmt.h"
 #include "misc.h"
+#include "settings.h"
+#include "sound.h"
 #include "sleeve/sleeve.h"
 #include "sleeve/gfx.h"
 #include "sleeve/font.h"
+#include "sleeve/library.h"
+#include "sleeve/player.h"
 
 #define C_BG     RGB(0x0F1013)
 #define C_GREY   RGB(0xA6AAB2)
 #define C_TERT   RGB(0x6D7179)
 #define C_WHITE  RGB(0xFFFFFF)
+#define C_BLACK  RGB(0x000000)
 #define C_ACCENT RGB(0x3B82F6)
+#define C_ONSUB  RGB(0xD5E3FD)
 
 #define BAR_H 22
 #define MENU_ROW_H 23
@@ -38,51 +45,18 @@
 #define MENU_W 170
 #define LIST_TOP 26
 #define LIST_ROW_H 40
-#define THUMB 32
-#define TILE 120
-#define MOSAIC 58
+#define TRACK_ROW_H 26
+#define TRACKS_TOP 152
+#define PILLS_Y 118
 
 #define PILL_TICKS 12
 #define SCROLL_TICKS 17
 #define SLIDE_TICKS 26
+#define LETTER_TICKS 70
+#define VOLUME_TICKS 140
 #define MAX_DEPTH 8
-
-struct album {
-    const char *title, *artist;
-    uint32_t c0, c1, tint;
-    px thumb[THUMB * THUMB];
-    px mosaic[MOSAIC * MOSAIC];
-};
-
-static struct album albums[] = {
-    { "The Black Parade", "My Chemical Romance", 0xA3A7B0, 0x1E2026, 0x555963, {0}, {0} },
-    { "Demon Days", "Gorillaz", 0x8AA04E, 0x1F2610, 0x506029, {0}, {0} },
-    { "Dizzy Up the Girl", "Goo Goo Dolls", 0xD98A45, 0x5A2C12, 0x8E4F22, {0}, {0} },
-    { "Dookie", "Green Day", 0x5B9BD5, 0x1B3A5C, 0x2F5E8F, {0}, {0} },
-    { "Ill Communication", "Beastie Boys", 0xD4AE3A, 0x5C4708, 0x8F7316, {0}, {0} },
-    { "Loveless", "My Bloody Valentine", 0xEE5A8C, 0x6B1238, 0x9C2452, {0}, {0} },
-};
-#define N_ALBUMS ((int)(sizeof(albums) / sizeof(albums[0])))
-
-struct menu_item {
-    const char *title, *sub;
-    uint32_t c0, c1, tint;
-    bool mosaic, round;
-    px tile[TILE * TILE];
-};
-
-static struct menu_item menu[] = {
-    { "Mixes", "New Music Weekly", 0x5C9BFF, 0x1D2F6B, 0x2B4C9B, false, false, {0} },
-    { "Albums", "6 albums", 0, 0, 0x2F5E8F, true, false, {0} },
-    { "Artists", "6 artists", 0x5B9BD5, 0x1B3A5C, 0x2F5E8F, false, true, {0} },
-    { "Songs", "71 songs", 0, 0, 0x9C2452, true, false, {0} },
-    { "Playlists", "3 playlists", 0x3C8DB0, 0x0E2A38, 0x2E6F8E, false, false, {0} },
-    { "Your Year", "18,420 minutes", 0x7B5FD0, 0x3A1F33, 0x5B4B8A, false, false, {0} },
-    { "Shuffle Songs", "71 songs", 0x5E97F8, 0x20477F, 0x26508F, false, false, {0} },
-    { "Settings", "Accent: Blue", 0x4A4E56, 0x24272C, 0x363A41, false, false, {0} },
-    { "Now Playing", "Basket Case", 0x5B9BD5, 0x1B3A5C, 0x2F5E8F, false, false, {0} },
-};
-#define N_MENU ((int)(sizeof(menu) / sizeof(menu[0])))
+#define MAX_ITEMS 1024
+#define MAX_SONGS 8192
 
 struct anim {
     int from, to;
@@ -90,23 +64,31 @@ struct anim {
     int ticks;
 };
 
-enum { SCR_MENU, SCR_LIST };
+enum { V_MENU, V_ALBUMS, V_ARTISTS, V_SONGS, V_ALBUM, V_NOW };
+enum { M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_NOW };
+
+static const char *const menu_titles[] = { "Albums", "Artists", "Songs", "Shuffle Songs", "Now Playing" };
 
 struct view {
-    int kind;
-    const char *title;
-    int sel, count;
-    int scroll;
+    int kind, arg;
+    int sel, count, scroll;
     struct anim pill, scroller;
+    int items[MAX_ITEMS];
 };
 
 static struct view stack[MAX_DEPTH];
-static int depth;
-static int visible;
+static int depth, visible;
 static struct anim strip;
-
 static px frame_buf[SCREEN_W * SCREEN_H];
 static struct canvas frame;
+static int song_tmp[MAX_SONGS];
+
+static int streak;
+static long last_step, letter_until, volume_until;
+static char letter[2];
+
+static px np_bg[SCREEN_W * SCREEN_H];
+static int np_bg_album = -1;
 
 static int ease_out(int t1024)
 {
@@ -139,99 +121,339 @@ static void anim_set(struct anim *a, int v)
     a->ticks = 0;
 }
 
-static void make_art(px *dst, int size, uint32_t c0, uint32_t c1)
+static int menu_count(void)
 {
-    px a = RGB(c0), b = RGB(c1), white = C_WHITE;
-    int x, y, cx = size * 28 / 100, cy = size * 22 / 100;
-    long r2 = (long)(size * 44 / 100) * (size * 44 / 100);
-    for (y = 0; y < size; y++) {
-        for (x = 0; x < size; x++) {
-            px p = px_mix(a, b, (x + y) * 256 / (2 * size - 2));
-            long d2 = (long)(x - cx) * (x - cx) + (long)(y - cy) * (y - cy);
-            if (d2 < r2)
-                p = px_blend(p, white, (unsigned)(77 * (r2 - d2) / r2));
-            dst[y * size + x] = p;
-        }
+    return player_active() ? M_NOW + 1 : M_NOW;
+}
+
+static px tint_of(int album)
+{
+    return lib_album(album)->tint;
+}
+
+static const char *fmt_time(char *buf, long secs)
+{
+    if (secs < 0)
+        secs = 0;
+    if (secs > 359999)
+        secs = 359999;
+    snprintf(buf, 12, "%d:%02d", (int)(secs / 60), (int)(secs % 60));
+    return buf;
+}
+
+static void pane_background(struct canvas *c, int x, int y, int w, int h, px tint)
+{
+    gfx_vgradient(c, x, y, w, h / 2, tint, px_mix(C_BG, tint, 90));
+    gfx_vgradient(c, x, y + h / 2, w, h - h / 2, px_mix(C_BG, tint, 90), C_BG);
+}
+
+static void play_glyph(struct canvas *c, int x, int y, int h, px color)
+{
+    int j;
+    for (j = 0; j < h; j++) {
+        int w = (j < h / 2 ? j : h - 1 - j) * 2 + 1;
+        gfx_fill(c, x, y + j, w > h ? h : w, 1, color);
     }
 }
 
-static void build_art(void)
+static void art_with_shadow(struct canvas *c, int x, int y, const px *art, int size, int r)
 {
-    int i;
-    for (i = 0; i < N_ALBUMS; i++) {
-        make_art(albums[i].thumb, THUMB, albums[i].c0, albums[i].c1);
-        make_art(albums[i].mosaic, MOSAIC, albums[i].c0, albums[i].c1);
-    }
-    for (i = 0; i < N_MENU; i++)
-        if (!menu[i].mosaic)
-            make_art(menu[i].tile, TILE, menu[i].c0, menu[i].c1);
+    gfx_round_rect(c, x - 1, y + 3, size + 2, size + 2, r + 1, C_BLACK, 80);
+    gfx_blit_rounded(c, x, y, art, size, size, r);
 }
 
-static void pane_background(struct canvas *c, int x, int w, px tint)
+static void blit_crop(struct canvas *c, int x, int y, const px *src, int sw, int cw, int ch, int r)
 {
-    gfx_vgradient(c, x, 0, w, SCREEN_H / 2, tint, px_mix(C_BG, tint, 90));
-    gfx_vgradient(c, x, SCREEN_H / 2, w, SCREEN_H - SCREEN_H / 2, px_mix(C_BG, tint, 90), C_BG);
+    static px tmp[76 * 76];
+    int j, ox = (sw - cw) / 2;
+    for (j = 0; j < ch; j++)
+        memcpy(&tmp[j * cw], &src[(j + ox) * sw + ox], cw * sizeof(px));
+    gfx_blit_rounded(c, x, y, tmp, cw, ch, r);
 }
 
-static void draw_menu(struct canvas *c, struct view *s, int xo, long now, bool *running)
+static void empty_note(struct canvas *c, int xo, const char *what)
 {
-    struct menu_item *m = &menu[s->sel];
-    int i, py = anim_value(&s->pill, now, running);
+    font_draw_centered(c, &font_row, xo + SCREEN_W / 2, 118, what, C_WHITE, 280);
+    font_draw_centered(c, &font_sub, xo + SCREEN_W / 2, 136, "Sync music from your computer to add some.", C_GREY, 300);
+}
+
+static void draw_menu(struct canvas *c, struct view *v, int xo, long now, bool *running)
+{
+    int i, py = anim_value(&v->pill, now, running);
     int rx = xo + MENU_W, cx = rx + (SCREEN_W - MENU_W) / 2;
+    int n_albums = lib_album_count();
+    const char *title = menu_titles[v->sel], *sub = "";
+    char subbuf[48];
+    px tint = RGB(0x363A41);
 
     gfx_fill(c, xo, 0, MENU_W, SCREEN_H, C_BG);
     gfx_round_rect(c, xo + 5, py / 16, MENU_W - 10, MENU_ROW_H - 2, 7, C_ACCENT, 255);
-    for (i = 0; i < N_MENU; i++) {
+    for (i = 0; i < v->count; i++) {
         int y = MENU_TOP + i * MENU_ROW_H;
-        font_draw(c, &font_menu, xo + 14, y + 16, menu[i].title, C_WHITE, MENU_W - 40);
-        gfx_chevron(c, xo + MENU_W - 20, y + 6, i == s->sel ? C_WHITE : C_TERT);
+        font_draw(c, &font_menu, xo + 14, y + 16, menu_titles[i], C_WHITE, MENU_W - 40);
+        gfx_chevron(c, xo + MENU_W - 20, y + 6, i == v->sel ? C_WHITE : C_TERT);
     }
 
-    pane_background(c, rx, SCREEN_W - MENU_W, RGB(m->tint));
-    gfx_fill_alpha(c, rx, 0, 1, SCREEN_H, C_WHITE, 13);
-    if (m->mosaic) {
-        int first = s->sel == 3 ? 2 : 0;
-        for (i = 0; i < 4; i++)
-            gfx_blit_rounded(c, rx + 15 + (i % 2) * (MOSAIC + 4), 34 + (i / 2) * (MOSAIC + 4),
-                             albums[first + i].mosaic, MOSAIC, MOSAIC, 6);
-    } else {
-        gfx_round_rect(c, rx + 15, 38, TILE, TILE, 12, RGB(0x000000), 70);
-        gfx_blit_rounded(c, rx + 15, 34, m->tile, TILE, TILE, m->round ? TILE / 2 : 10);
+    if (v->sel == M_NOW && player_song() >= 0) {
+        const struct lib_song *s = lib_song(player_song());
+        tint = tint_of(s->album);
+        title = lib_str(s->title);
+        sub = lib_str(s->artist);
+    } else if (n_albums > 0) {
+        int a = lib_album_by_title(0);
+        tint = tint_of(v->sel == M_SONGS ? lib_album_by_title(n_albums - 1) : a);
+        if (v->sel == M_ALBUMS || v->sel == M_SONGS)
+            snprintf(subbuf, sizeof(subbuf), v->sel == M_ALBUMS ? "%d albums" : "%d songs",
+                     v->sel == M_ALBUMS ? n_albums : lib_song_count());
+        else if (v->sel == M_ARTISTS)
+            snprintf(subbuf, sizeof(subbuf), "%d artists", lib_artist_count());
+        else
+            snprintf(subbuf, sizeof(subbuf), "%d songs", lib_song_count());
+        sub = subbuf;
     }
-    font_draw_centered(c, &font_title, cx, 176, m->title, C_WHITE, 134);
-    font_draw_centered(c, &font_sub, cx, 192, m->sub, C_GREY, 134);
+    pane_background(c, rx, 0, SCREEN_W - MENU_W, SCREEN_H, tint);
+    gfx_fill_alpha(c, rx, 0, 1, SCREEN_H, C_WHITE, 13);
+    if (n_albums > 0) {
+        if (v->sel == M_ALBUMS || v->sel == M_SONGS) {
+            for (i = 0; i < 4; i++) {
+                int k = v->sel == M_SONGS ? n_albums - 1 - i : i;
+                if (k < 0 || k >= n_albums)
+                    k = 0;
+                blit_crop(c, rx + 15 + (i % 2) * 62, 34 + (i / 2) * 62, lib_art76(lib_album_by_title(k)), 76, 58, 58, 6);
+            }
+        } else {
+            int a = v->sel == M_NOW && player_song() >= 0 ? lib_song(player_song())->album
+                  : v->sel == M_SHUFFLE ? lib_album_by_title(n_albums / 2) : lib_album_by_title(0);
+            art_with_shadow(c, rx + 17, 36, lib_art116(a), 116, v->sel == M_ARTISTS ? 58 : 10);
+        }
+    }
+    font_draw_centered(c, &font_title, cx, 176, title, C_WHITE, 134);
+    font_draw_centered(c, &font_sub, cx, 192, sub, C_GREY, 134);
 }
 
-static void draw_list(struct canvas *c, struct view *s, int xo, long now, bool *running)
+static void list_row(struct view *v, int i, const px **art, bool *round, const char **title, const char **sub, char *detail)
 {
-    int i, scroll = anim_value(&s->scroller, now, running) / 16;
-    int py = anim_value(&s->pill, now, running) / 16 - scroll;
+    *round = false;
+    detail[0] = 0;
+    if (v->kind == V_ALBUMS) {
+        const struct lib_album *a = lib_album(v->items[i]);
+        *art = lib_thumb(v->items[i]);
+        *title = lib_str(a->title);
+        if (v->arg >= 0) {
+            static char year[8];
+            snprintf(year, sizeof(year), "%d", a->year);
+            *sub = a->year ? year : "";
+        } else
+            *sub = lib_str(a->artist);
+    } else if (v->kind == V_ARTISTS) {
+        static char n[16];
+        int j, count = 0, first = -1;
+        for (j = 0; j < lib_album_count(); j++)
+            if (lib_album(j)->artist_idx == i) {
+                if (first < 0)
+                    first = j;
+                count++;
+            }
+        *art = lib_thumb(first < 0 ? 0 : first);
+        *round = true;
+        *title = lib_artist(i);
+        snprintf(n, sizeof(n), count == 1 ? "%d album" : "%d albums", count);
+        *sub = n;
+    } else {
+        const struct lib_song *s = lib_song(lib_song_by_title(i));
+        *art = lib_thumb(s->album);
+        *title = lib_str(s->title);
+        *sub = lib_str(s->artist);
+        fmt_time(detail, s->duration);
+    }
+}
+
+static void draw_list(struct canvas *c, struct view *v, int xo, long now, bool *running)
+{
+    int i, scroll = anim_value(&v->scroller, now, running) / 16;
+    int py = anim_value(&v->pill, now, running) / 16 - scroll;
+    char detail[12];
 
     gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
+    if (v->count == 0) {
+        empty_note(c, xo, v->kind == V_SONGS ? "No songs yet" : v->kind == V_ARTISTS ? "No artists yet" : "No albums yet");
+        return;
+    }
     gfx_round_rect(c, xo + 5, py, SCREEN_W - 10, LIST_ROW_H - 2, 8, C_ACCENT, 255);
-    for (i = 0; i < s->count; i++) {
-        const struct album *a = &albums[i % N_ALBUMS];
-        int y = LIST_TOP + i * LIST_ROW_H - scroll;
-        bool on = i == s->sel;
+    for (i = 0; i < v->count; i++) {
+        int y = LIST_TOP + i * LIST_ROW_H - scroll, tw = 236;
+        bool on = i == v->sel, round;
+        const px *art;
+        const char *title, *sub;
         if (y > SCREEN_H || y + LIST_ROW_H < 0)
             continue;
-        gfx_blit_rounded(c, xo + 11, y + 4, a->thumb, THUMB, THUMB, 5);
-        font_draw(c, &font_row, xo + 52, y + 18, a->title, C_WHITE, 236);
-        font_draw(c, &font_sub, xo + 52, y + 33, a->artist, on ? RGB(0xD5E3FD) : C_GREY, 236);
-        gfx_chevron(c, xo + SCREEN_W - 20, y + 15, on ? C_WHITE : C_TERT);
+        list_row(v, i, &art, &round, &title, &sub, detail);
+        gfx_blit_rounded(c, xo + 11, y + 4, art, 32, 32, round ? 16 : 5);
+        if (detail[0]) {
+            int dw = font_width(&font_sub, detail);
+            font_draw(c, &font_sub, xo + SCREEN_W - 13 - dw, y + 25, detail, on ? C_ONSUB : C_GREY, 0);
+            tw = SCREEN_W - 13 - dw - 8 - 52;
+        } else
+            gfx_chevron(c, xo + SCREEN_W - 20, y + 15, on ? C_WHITE : C_TERT);
+        font_draw(c, &font_row, xo + 52, y + 18, title, C_WHITE, tw);
+        font_draw(c, &font_sub, xo + 52, y + 33, sub, on ? C_ONSUB : C_GREY, tw);
+    }
+    if (v->kind == V_SONGS && TIME_BEFORE(now, letter_until) && v == &stack[depth - 1]) {
+        *running = true;
+        gfx_round_rect(c, xo + 126, 97, 68, 68, 15, RGB(0x24272C), 240);
+        font_draw_centered(c, &font_letter, xo + 160, 144, letter, C_WHITE, 0);
     }
 }
 
-static void draw_bar(struct canvas *c, const char *title)
+static void draw_pill(struct canvas *c, int x, int y, const char *label, bool on, bool play)
+{
+    int w = font_width(&font_title, label) + (play ? 36 : 26);
+    gfx_round_rect(c, x, y, w, 26, 13, on ? C_ACCENT : C_WHITE, on ? 255 : 36);
+    if (play)
+        play_glyph(c, x + 12, y + 8, 10, C_WHITE);
+    font_draw(c, &font_title, x + (play ? 26 : 13), y + 17, label, C_WHITE, 0);
+}
+
+static int draw_album(struct canvas *c, struct view *v, int xo, long now, bool *running)
+{
+    const struct lib_album *a = lib_album(v->arg);
+    int i, scroll = anim_value(&v->scroller, now, running) / 16;
+    int py = anim_value(&v->pill, now, running) / 16 - scroll;
+    int cur = player_song();
+    char meta[64], dur[12], num[12];
+    long total = 0;
+
+    for (i = 0; i < a->n_songs; i++)
+        total += lib_song(a->first_song + i)->duration;
+    if (a->year)
+        snprintf(meta, sizeof(meta), "%d · %d songs · %ld min", a->year, a->n_songs, (total + 30) / 60);
+    else
+        snprintf(meta, sizeof(meta), "%d songs · %ld min", a->n_songs, (total + 30) / 60);
+
+    gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
+    gfx_vgradient(c, xo, -scroll, SCREEN_W, 64, a->tint, px_mix(a->tint, C_BG, 77));
+    gfx_vgradient(c, xo, 64 - scroll, SCREEN_W, 106, px_mix(a->tint, C_BG, 77), C_BG);
+    art_with_shadow(c, xo + 12, 32 - scroll, lib_art76(v->arg), 76, 8);
+    font_draw(c, &font_small, xo + 100, 44 - scroll, "ALBUM", px_mix(a->tint, C_WHITE, 190), 0);
+    font_draw(c, &font_head, xo + 100, 64 - scroll, lib_str(a->title), C_WHITE, 208);
+    font_draw(c, &font_title, xo + 100, 81 - scroll, lib_str(a->artist), C_WHITE, 208);
+    font_draw(c, &font_small, xo + 100, 97 - scroll, meta, px_mix(a->tint, C_WHITE, 175), 208);
+    draw_pill(c, xo + 12, PILLS_Y - scroll, "Play", v->sel == 0, true);
+    draw_pill(c, xo + 12 + font_width(&font_title, "Play") + 44, PILLS_Y - scroll, "Shuffle", v->sel == 1, false);
+
+    if (v->sel >= 2)
+        gfx_round_rect(c, xo + 5, py, SCREEN_W - 10, TRACK_ROW_H - 2, 7, C_ACCENT, 255);
+    for (i = 0; i < a->n_songs; i++) {
+        const struct lib_song *s = lib_song(a->first_song + i);
+        int y = TRACKS_TOP + i * TRACK_ROW_H - scroll, dw;
+        bool on = v->sel == i + 2;
+        if (y > SCREEN_H || y + TRACK_ROW_H < 0)
+            continue;
+        fmt_time(dur, s->duration);
+        dw = font_width(&font_sub, dur);
+        if ((int)(a->first_song + i) == cur) {
+            px bar = on ? C_WHITE : C_ACCENT;
+            gfx_fill(c, xo + 15, y + 12, 2, 7, bar);
+            gfx_fill(c, xo + 19, y + 8, 2, 11, bar);
+            gfx_fill(c, xo + 23, y + 10, 2, 9, bar);
+        } else {
+            snprintf(num, sizeof(num), "%d", s->track ? s->track : i + 1);
+            font_draw(c, &font_small, xo + 27 - font_width(&font_small, num), y + 17, num, on ? C_ONSUB : C_TERT, 0);
+        }
+        font_draw(c, &font_row, xo + 35, y + 18, lib_str(s->title), C_WHITE, SCREEN_W - 35 - 13 - dw - 8);
+        font_draw(c, &font_sub, xo + SCREEN_W - 13 - dw, y + 17, dur, on ? C_ONSUB : C_GREY, 0);
+    }
+    return scroll;
+}
+
+static void build_np_background(int album)
+{
+    const px *src = lib_blur(album);
+    int x, y;
+    for (y = 0; y < SCREEN_H; y++) {
+        int sy = y * 29 * 256 / (SCREEN_H - 1), y0 = sy >> 8, fy = sy & 255, y1 = y0 < 29 ? y0 + 1 : 29;
+        unsigned shade = 77 + (y * (184 - 77)) / SCREEN_H;
+        for (x = 0; x < SCREEN_W; x++) {
+            int sx = x * 39 * 256 / (SCREEN_W - 1), x0 = sx >> 8, fx = sx & 255, x1 = x0 < 39 ? x0 + 1 : 39;
+            px top = px_mix(src[y0 * 40 + x0], src[y0 * 40 + x1], fx);
+            px bot = px_mix(src[y1 * 40 + x0], src[y1 * 40 + x1], fx);
+            np_bg[y * SCREEN_W + x] = px_blend(px_mix(top, bot, fy), RGB(0x08090B), shade);
+        }
+    }
+    np_bg_album = album;
+}
+
+static void draw_now(struct canvas *c, int xo)
+{
+    int song = player_song(), next = player_next_song();
+    const struct lib_song *s;
+    char el[12], rem[13], pos[24], upnext[160];
+    long elapsed, length;
+
+    if (song < 0) {
+        gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
+        font_draw_centered(c, &font_row, xo + SCREEN_W / 2, 124, "Nothing playing", C_GREY, 0);
+        return;
+    }
+    s = lib_song(song);
+    if (np_bg_album != s->album)
+        build_np_background(s->album);
+    gfx_blit(c, xo, 0, np_bg, SCREEN_W, SCREEN_H);
+    art_with_shadow(c, xo + 14, 34, lib_art116(s->album), 116, 10);
+
+    snprintf(pos, sizeof(pos), "%d of %d", player_position() + 1, player_queue_length());
+    font_draw(c, &font_small, xo + 144, 48, pos, RGB(0xB4B6BB), 0);
+    font_draw(c, &font_np, xo + 144, 70, lib_str(s->title), C_WHITE, 164);
+    font_draw(c, &font_title, xo + 144, 89, lib_str(s->artist), RGB(0xE6E7E9), 164);
+    font_draw(c, &font_sub, xo + 144, 105, lib_str(lib_album(s->album)->title), RGB(0xB4B6BB), 164);
+
+    if (TIME_BEFORE(current_tick, volume_until)) {
+        int lo = sound_min(SOUND_VOLUME), hi = sound_max(SOUND_VOLUME);
+        int pct = hi > lo ? (global_status.volume - lo) * 100 / (hi - lo) : 0;
+        font_draw(c, &font_small, xo + 14, 172, "VOL", RGB(0xB4B6BB), 0);
+        gfx_round_rect(c, xo + 40, 166, 266, 4, 2, C_WHITE, 56);
+        gfx_round_rect(c, xo + 40, 166, 266 * pct / 100, 4, 2, C_WHITE, 255);
+    } else {
+        elapsed = player_elapsed_ms();
+        length = player_length_ms();
+        gfx_round_rect(c, xo + 14, 166, 292, 4, 2, C_WHITE, 56);
+        if (length > 0)
+            gfx_round_rect(c, xo + 14, 166, (int)(292 * (elapsed / 100) / (length / 100 ? length / 100 : 1)), 4, 2, C_WHITE, 255);
+        fmt_time(el, elapsed / 1000);
+        rem[0] = '-';
+        fmt_time(rem + 1, (length - elapsed) / 1000);
+        font_draw(c, &font_small, xo + 14, 186, el, RGB(0xB4B6BB), 0);
+        font_draw(c, &font_small, xo + 306 - font_width(&font_small, rem), 186, rem, RGB(0xB4B6BB), 0);
+    }
+
+    gfx_round_rect(c, xo + 14, 200, 292, 26, 13, C_WHITE, 30);
+    font_draw(c, &font_small, xo + 26, 217, "UP NEXT", RGB(0xB4B6BB), 0);
+    if (next >= 0)
+        snprintf(upnext, sizeof(upnext), "%s · %s", lib_str(lib_song(next)->title), lib_str(lib_song(next)->artist));
+    else
+        snprintf(upnext, sizeof(upnext), "End of queue");
+    font_draw(c, &font_sub, xo + 82, 217, upnext, C_WHITE, 214);
+}
+
+static void draw_bar(struct canvas *c, const char *title, bool solid)
 {
     int level = battery_level();
     int bx = SCREEN_W - 28;
-    gfx_fill_alpha(c, 0, 0, SCREEN_W, BAR_H, C_BG, 220);
-    font_draw(c, &font_title, 11, 15, title, C_WHITE, SCREEN_W - 60);
+    if (solid)
+        gfx_fill_alpha(c, 0, 0, SCREEN_W, BAR_H, C_BG, 220);
+    font_draw(c, &font_title, 11, 15, title, C_WHITE, SCREEN_W - 70);
+    if (player_active()) {
+        if (player_playing())
+            play_glyph(c, bx - 14, 7, 9, C_ACCENT);
+        else {
+            gfx_fill(c, bx - 14, 7, 2, 8, C_GREY);
+            gfx_fill(c, bx - 10, 7, 2, 8, C_GREY);
+        }
+    }
     if (level < 0)
         level = 100;
-    gfx_round_rect(c, bx, 6, 18, 10, 3, RGB(0xFFFFFF), 140);
-    gfx_round_rect(c, bx + 1, 7, 16, 8, 2, C_BG, 255);
+    gfx_round_rect(c, bx, 6, 18, 10, 3, C_WHITE, 140);
+    gfx_round_rect(c, bx + 1, 7, 16, 8, 2, solid ? C_BG : RGB(0x1A1B1F), 255);
     gfx_round_rect(c, bx + 2, 8, 2 + 12 * level / 100, 6, 1, C_WHITE, 255);
     gfx_fill_alpha(c, bx + 18, 9, 2, 4, C_WHITE, 140);
 }
@@ -239,76 +461,146 @@ static void draw_bar(struct canvas *c, const char *title)
 static bool render(long now)
 {
     bool running = false;
-    int i, pos = anim_value(&strip, now, &running);
+    int i, pos = anim_value(&strip, now, &running), album_scroll = 0;
+    struct view *top = &stack[depth - 1];
+    const char *title = "Sleeve";
+    bool solid = true;
+
     for (i = 0; i < visible; i++) {
+        struct view *v = &stack[i];
         int xo = i * SCREEN_W - pos / 16;
         if (xo <= -SCREEN_W || xo >= SCREEN_W)
             continue;
         canvas_clip(&frame, xo, 0, xo + SCREEN_W, SCREEN_H);
-        if (stack[i].kind == SCR_MENU)
-            draw_menu(&frame, &stack[i], xo, now, &running);
+        if (v->kind == V_MENU)
+            draw_menu(&frame, v, xo, now, &running);
+        else if (v->kind == V_ALBUM) {
+            int sc = draw_album(&frame, v, xo, now, &running);
+            if (v == top)
+                album_scroll = sc;
+        } else if (v->kind == V_NOW)
+            draw_now(&frame, xo);
         else
-            draw_list(&frame, &stack[i], xo, now, &running);
+            draw_list(&frame, v, xo, now, &running);
     }
     canvas_unclip(&frame);
-    draw_bar(&frame, depth == 1 ? "Sleeve" : stack[depth - 1].title);
+
+    if (top->kind == V_ALBUMS)
+        title = top->arg >= 0 ? lib_artist(top->arg) : "Albums";
+    else if (top->kind == V_ARTISTS)
+        title = "Artists";
+    else if (top->kind == V_SONGS)
+        title = "Songs";
+    else if (top->kind == V_NOW) {
+        title = "Now Playing";
+        solid = false;
+    } else if (top->kind == V_ALBUM) {
+        solid = album_scroll > 84;
+        title = solid ? lib_str(lib_album(top->arg)->title) : "";
+    }
+    draw_bar(&frame, title, solid);
     if (!running)
         visible = depth;
     return running;
 }
 
-static int row_y(const struct view *s, int i)
+static int row_y(const struct view *v, int i)
 {
-    return s->kind == SCR_MENU ? MENU_TOP + i * MENU_ROW_H : LIST_TOP + i * LIST_ROW_H;
+    if (v->kind == V_MENU)
+        return MENU_TOP + i * MENU_ROW_H;
+    if (v->kind == V_ALBUM)
+        return i < 2 ? PILLS_Y : TRACKS_TOP + (i - 2) * TRACK_ROW_H;
+    return LIST_TOP + i * LIST_ROW_H;
 }
 
-static int row_h(const struct view *s)
+static int row_h(const struct view *v)
 {
-    return s->kind == SCR_MENU ? MENU_ROW_H : LIST_ROW_H;
+    return v->kind == V_MENU ? MENU_ROW_H : v->kind == V_ALBUM ? TRACK_ROW_H : LIST_ROW_H;
+}
+
+static void song_letter(int k)
+{
+    const char *t = lib_str(lib_song(lib_song_by_title(k))->title);
+    char ch;
+    if (!strncasecmp(t, "the ", 4))
+        t += 4;
+    ch = *t;
+    if (ch >= 'a' && ch <= 'z')
+        ch -= 32;
+    letter[0] = (ch >= 'A' && ch <= 'Z') ? ch : '#';
+    letter[1] = 0;
 }
 
 static void step(int d, long now)
 {
-    struct view *s = &stack[depth - 1];
-    int sel = s->sel + d, y, h, scroll = s->scroll;
+    struct view *v = &stack[depth - 1];
+    int sel, y, h, scroll = v->scroll, mag = 1;
+
+    if (v->kind == V_NOW) {
+        adjust_volume(d);
+        volume_until = now + VOLUME_TICKS;
+        return;
+    }
+    streak = now - last_step < 12 ? streak + 1 : 0;
+    last_step = now;
+    if (v->count > 40)
+        mag = streak > 30 ? 4 : streak > 12 ? 2 : 1;
+    sel = v->sel + d * mag;
     if (sel < 0)
         sel = 0;
-    if (sel >= s->count)
-        sel = s->count - 1;
-    if (sel == s->sel)
+    if (sel >= v->count)
+        sel = v->count - 1;
+    if (sel == v->sel || v->count == 0)
         return;
-    s->sel = sel;
-    y = row_y(s, sel);
-    h = row_h(s);
+    v->sel = sel;
+    y = row_y(v, sel);
+    h = row_h(v);
     if (y - scroll < LIST_TOP + 2)
         scroll = y - (LIST_TOP + 2);
     if (y + h - scroll > SCREEN_H - 4)
         scroll = y + h - (SCREEN_H - 4);
-    if (scroll < 0)
+    if (scroll < 0 || v->kind == V_MENU || (v->kind == V_ALBUM && sel < 2))
         scroll = 0;
-    if (s->kind == SCR_MENU)
-        scroll = 0;
-    anim_to(&s->pill, (y + 1) * 16, PILL_TICKS, now);
-    if (scroll != s->scroll) {
-        s->scroll = scroll;
-        anim_to(&s->scroller, scroll * 16, SCROLL_TICKS, now);
+    anim_to(&v->pill, (y + 1) * 16, streak > 3 ? 3 : PILL_TICKS, now);
+    if (scroll != v->scroll) {
+        v->scroll = scroll;
+        anim_to(&v->scroller, scroll * 16, streak > 3 ? 3 : SCROLL_TICKS, now);
+    }
+    if (v->kind == V_SONGS && streak >= 3) {
+        song_letter(sel);
+        letter_until = now + LETTER_TICKS;
     }
 }
 
-static void push_list(const char *title, long now)
+static struct view *push(int kind, int arg, long now)
 {
-    struct view *s;
+    struct view *v;
+    int i;
     if (depth >= MAX_DEPTH)
-        return;
-    s = &stack[depth++];
-    memset(s, 0, sizeof(*s));
-    s->kind = SCR_LIST;
-    s->title = title;
-    s->count = N_ALBUMS;
-    anim_set(&s->pill, (LIST_TOP + 1) * 16);
-    anim_set(&s->scroller, 0);
+        return NULL;
+    v = &stack[depth++];
+    v->kind = kind;
+    v->arg = arg;
+    v->sel = 0;
+    v->scroll = 0;
+    v->count = 0;
+    if (kind == V_ALBUMS) {
+        for (i = 0; i < lib_album_count() && v->count < MAX_ITEMS; i++) {
+            int a = arg >= 0 ? i : lib_album_by_title(i);
+            if (arg < 0 || lib_album(a)->artist_idx == arg)
+                v->items[v->count++] = a;
+        }
+    } else if (kind == V_ARTISTS)
+        v->count = lib_artist_count();
+    else if (kind == V_SONGS)
+        v->count = lib_song_count();
+    else if (kind == V_ALBUM)
+        v->count = 2 + lib_album(arg)->n_songs;
+    anim_set(&v->pill, (row_y(v, kind == V_ALBUM ? 2 : 0) + 1) * 16);
+    anim_set(&v->scroller, 0);
     visible = depth;
     anim_to(&strip, (depth - 1) * SCREEN_W * 16, SLIDE_TICKS, now);
+    return v;
 }
 
 static void pop(long now)
@@ -319,11 +611,50 @@ static void pop(long now)
     anim_to(&strip, (depth - 1) * SCREEN_W * 16, SLIDE_TICKS, now);
 }
 
+static void play_and_show(int n, int start, bool shuffle, long now)
+{
+    player_play(song_tmp, n, start, shuffle);
+    push(V_NOW, 0, now);
+}
+
 static void select_item(long now)
 {
-    struct view *s = &stack[depth - 1];
-    if (s->kind == SCR_MENU)
-        push_list(menu[s->sel].title, now);
+    struct view *v = &stack[depth - 1];
+    int i, n;
+    if (v->kind == V_MENU) {
+        n = lib_song_count();
+        if (v->sel == M_ALBUMS)
+            push(V_ALBUMS, -1, now);
+        else if (v->sel == M_ARTISTS)
+            push(V_ARTISTS, 0, now);
+        else if (v->sel == M_SONGS)
+            push(V_SONGS, 0, now);
+        else if (v->sel == M_SHUFFLE && n > 0) {
+            if (n > MAX_SONGS)
+                n = MAX_SONGS;
+            for (i = 0; i < n; i++)
+                song_tmp[i] = i;
+            play_and_show(n, (int)(current_tick % n), true, now);
+        } else if (v->sel == M_NOW)
+            push(V_NOW, 0, now);
+    } else if (v->kind == V_ALBUMS && v->count) {
+        push(V_ALBUM, v->items[v->sel], now);
+    } else if (v->kind == V_ARTISTS && v->count) {
+        push(V_ALBUMS, v->sel, now);
+    } else if (v->kind == V_SONGS && v->count) {
+        n = v->count > MAX_SONGS ? MAX_SONGS : v->count;
+        for (i = 0; i < n; i++)
+            song_tmp[i] = lib_song_by_title(i);
+        play_and_show(n, v->sel, false, now);
+    } else if (v->kind == V_ALBUM) {
+        const struct lib_album *a = lib_album(v->arg);
+        for (i = 0; i < a->n_songs; i++)
+            song_tmp[i] = a->first_song + i;
+        if (v->sel == 1)
+            play_and_show(a->n_songs, (int)(current_tick % a->n_songs), true, now);
+        else
+            play_and_show(a->n_songs, v->sel >= 2 ? v->sel - 2 : 0, false, now);
+    }
 }
 
 static void handle(long btn, long now)
@@ -348,15 +679,20 @@ static void handle(long btn, long now)
         select_item(now);
     else if (btn & BUTTON_MENU)
         pop(now);
+    else if (btn & BUTTON_PLAY)
+        player_toggle();
+    else if (btn & BUTTON_LEFT)
+        player_prev();
+    else if (btn & BUTTON_RIGHT)
+        player_next();
 }
 
 #ifdef SIMULATOR
 #include <stdlib.h>
-#include <stdio.h>
 #include "file.h"
 #include "dir.h"
 
-/* SLEEVE_SCRIPT drives the simulator: u d (scroll), s (select), m (menu), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
+/* SLEEVE_SCRIPT drives the simulator: u d (wheel), s m p l r (buttons), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
 static const char *script;
 static long script_wait_until;
 
@@ -409,6 +745,9 @@ static long script_next(void)
     if (!strcmp(tok, "d")) return BUTTON_SCROLL_FWD;
     if (!strcmp(tok, "s")) return BUTTON_SELECT;
     if (!strcmp(tok, "m")) return BUTTON_MENU;
+    if (!strcmp(tok, "p")) return BUTTON_PLAY;
+    if (!strcmp(tok, "l")) return BUTTON_LEFT;
+    if (!strcmp(tok, "r")) return BUTTON_RIGHT;
     if (!strcmp(tok, "q")) exit(0);
     if (tok[0] == 'w')
         script_wait_until = current_tick + atoi(tok + 1);
@@ -422,11 +761,10 @@ void sleeve_main(void)
 {
     struct view *root = &stack[0];
     canvas_init(&frame, frame_buf, SCREEN_W, SCREEN_H);
-    build_art();
+    lib_load();
     memset(root, 0, sizeof(*root));
-    root->kind = SCR_MENU;
-    root->title = "Sleeve";
-    root->count = N_MENU;
+    root->kind = V_MENU;
+    root->count = menu_count();
     anim_set(&root->pill, (MENU_TOP + 1) * 16);
     anim_set(&root->scroller, 0);
     depth = visible = 1;
@@ -437,9 +775,14 @@ void sleeve_main(void)
 #endif
 
     for (;;) {
-        long now = current_tick;
-        bool busy = render(now);
-        long btn;
+        long now = current_tick, btn;
+        bool busy;
+        root->count = menu_count();
+        if (root->sel >= root->count) {
+            root->sel = root->count - 1;
+            anim_set(&root->pill, (MENU_TOP + root->sel * MENU_ROW_H + 1) * 16);
+        }
+        busy = render(now);
         lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
         lcd_update();
 #ifdef SIMULATOR
@@ -449,7 +792,7 @@ void sleeve_main(void)
                 btn = button_get_w_tmo(1);
         } else
 #endif
-        btn = button_get_w_tmo(busy ? 1 : HZ);
+        btn = button_get_w_tmo(busy ? 1 : player_active() ? HZ / 5 : HZ);
         if (btn != BUTTON_NONE)
             handle(btn, current_tick);
     }

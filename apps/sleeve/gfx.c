@@ -18,33 +18,46 @@
 #include <string.h>
 #include "sleeve/gfx.h"
 
-#define MAX_RADIUS 24
+#define MAX_RADIUS 64
+#define CORNER_SLOTS 4
 
-static unsigned char corner_cov[MAX_RADIUS + 1][MAX_RADIUS * MAX_RADIUS];
-static bool corner_ready[MAX_RADIUS + 1];
+struct corner_slot {
+    int r;
+    unsigned long used;
+    unsigned char cov[MAX_RADIUS * MAX_RADIUS];
+};
+static struct corner_slot corners[CORNER_SLOTS];
+static unsigned long corner_clock;
 
 static const unsigned char *corner(int r)
 {
-    if (!corner_ready[r]) {
-        int i, j, sx, sy;
-        int r8 = r * 8, rr = r8 * r8;
-        for (j = 0; j < r; j++) {
-            for (i = 0; i < r; i++) {
-                int hits = 0;
-                for (sy = 0; sy < 4; sy++) {
-                    for (sx = 0; sx < 4; sx++) {
-                        int dx = r8 - (i * 8 + sx * 2 + 1);
-                        int dy = r8 - (j * 8 + sy * 2 + 1);
-                        if (dx * dx + dy * dy <= rr)
-                            hits++;
-                    }
-                }
-                corner_cov[r][j * r + i] = hits >= 16 ? 255 : hits * 16;
-            }
+    struct corner_slot *slot = &corners[0];
+    int i, j, sx, sy, r8 = r * 8, rr = r8 * r8;
+    for (i = 0; i < CORNER_SLOTS; i++) {
+        if (corners[i].r == r) {
+            corners[i].used = ++corner_clock;
+            return corners[i].cov;
         }
-        corner_ready[r] = true;
+        if (corners[i].used < slot->used)
+            slot = &corners[i];
     }
-    return corner_cov[r];
+    for (j = 0; j < r; j++) {
+        for (i = 0; i < r; i++) {
+            int hits = 0;
+            for (sy = 0; sy < 4; sy++) {
+                for (sx = 0; sx < 4; sx++) {
+                    int dx = r8 - (i * 8 + sx * 2 + 1);
+                    int dy = r8 - (j * 8 + sy * 2 + 1);
+                    if (dx * dx + dy * dy <= rr)
+                        hits++;
+                }
+            }
+            slot->cov[j * r + i] = hits >= 16 ? 255 : hits * 16;
+        }
+    }
+    slot->r = r;
+    slot->used = ++corner_clock;
+    return slot->cov;
 }
 
 void canvas_init(struct canvas *c, px *buf, int w, int h)

@@ -33,7 +33,7 @@ struct sleeve_font {
     int ascent, descent;
 };
 
-extern const struct sleeve_font font_title, font_menu, font_row, font_sub, font_small;
+extern const struct sleeve_font font_title, font_menu, font_row, font_sub, font_small, font_head, font_np, font_letter;
 
 int font_width(const struct sleeve_font *f, const char *s);
 /* Draws s with its baseline at y; cuts it with an ellipsis past max_w (0 = no limit). Returns the pen x. */

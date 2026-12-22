@@ -19,6 +19,8 @@ main.c
 sleeve/sleeve.c
 sleeve/gfx.c
 sleeve/font.c
+sleeve/library.c
+sleeve/player.c
 menu.c
 menus/menu_common.c
 menus/display_menu.c
