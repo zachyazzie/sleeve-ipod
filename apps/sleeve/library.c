@@ -47,6 +47,7 @@ static struct lib_song *songs;
 static const uint32_t *artists, *album_order, *song_order, *playlist_songs;
 static struct lib_playlist *playlists;
 static const char *strings;
+static uint32_t fingerprint;
 
 static px thumbs[MAX_ALBUMS][T32];
 static px blurs[MAX_ALBUMS][TBLUR];
@@ -251,6 +252,9 @@ bool lib_load(void)
     playlists = (struct lib_playlist *)(song_order + hdr->n_songs);
     playlist_songs = (const uint32_t *)(playlists + hdr->n_playlists);
     strings = base + hdr->strings_off;
+    fingerprint = 2166136261u;
+    for (i = 0; i < (int)hdr->strings_off; i++)
+        fingerprint = (fingerprint ^ (unsigned char)base[i]) * 16777619u;
 
     fd = open(SLEEVE_DIR "/art.bin", O_RDONLY);
     for (i = 0; i < (int)hdr->n_albums; i++) {
@@ -280,6 +284,7 @@ bool lib_load(void)
     return true;
 }
 
+uint32_t lib_fingerprint(void) { return fingerprint; }
 int lib_album_count(void) { return hdr ? (int)hdr->n_albums : 0; }
 int lib_song_count(void) { return hdr ? (int)hdr->n_songs : 0; }
 int lib_artist_count(void) { return hdr ? (int)hdr->n_artists : 0; }

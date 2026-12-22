@@ -37,5 +37,11 @@ bool player_shuffled(void);
 void player_set_shuffle(bool on);
 int player_repeat(void);
 void player_cycle_repeat(void);
+void player_save(bool queue_too);
+void player_resume_load(void);
+void player_reset(void);
+void player_tick(void);
+void player_seek_begin(void);
+void player_seek_end(long ms);
 
 #endif

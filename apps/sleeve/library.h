@@ -49,6 +49,7 @@ struct lib_playlist {
 #define NO_ART 0xFFFF
 
 bool lib_load(void);
+uint32_t lib_fingerprint(void);
 int lib_album_count(void);
 int lib_song_count(void);
 int lib_artist_count(void);

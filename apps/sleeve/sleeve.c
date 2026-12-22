@@ -27,6 +27,10 @@
 #include "settings.h"
 #include "sound.h"
 #include "backlight.h"
+#include "power.h"
+#include "usb.h"
+#include "playlist.h"
+#include "ata_idle_notify.h"
 #include "file.h"
 #include "string-extra.h"
 #include "sleeve/sleeve.h"
@@ -82,6 +86,8 @@ static const char *const menu_titles[] = { "Playlists", "Artists", "Albums", "So
 #define SHEET_TICKS 18
 #define TOAST_TICKS 150
 #define HOLD_TICKS 50
+#define POWER_TICKS 200
+#define C_CHARGE RGB(0x30D158)
 #define SETTINGS_FILE SLEEVE_DIR "/settings.txt"
 
 static const struct { const char *name; unsigned long hex; } accents[] = {
@@ -92,8 +98,13 @@ static const struct { const char *name; unsigned long hex; } accents[] = {
 static int accent_idx, art_gen = 1;
 static px accent_color = RGB(0x3B82F6), onsub_color = RGB(0xD5E3FD);
 
-enum { S_ACCENT, S_REPEAT, S_BACKLIGHT, S_LIBRARY, S_ABOUT, S_COUNT };
+enum { S_ACCENT, S_REPEAT, S_BACKLIGHT, S_SLEEP, S_LIBRARY, S_ABOUT, S_COUNT };
 static const int backlight_secs[] = { 10, 30, 60, 0 };
+static const int sleep_mins[] = { 0, 15, 30, 60, 90 };
+static int sleep_idx;
+
+void font_disable_all(void);
+void font_enable_all(void);
 
 enum { A_PLAY_NEXT, A_PLAY_LAST, A_ADD_OTG, A_REMOVE_OTG, A_FAV_ADD, A_FAV_REMOVE, A_GO_ALBUM, A_GO_ARTIST,
        A_CLEAR_ASK, A_CLEAR, A_CANCEL };
@@ -142,8 +153,12 @@ static struct {
 } sheet;
 static char toast[40];
 static long toast_until;
-static bool sel_down, sel_held;
-static long sel_t0;
+static struct {
+    long btn, t0;
+    bool held;
+} press;
+static bool seeking;
+static long seek_ms, seek_last, seek_t0;
 
 static void set_accent(int i)
 {
@@ -216,6 +231,9 @@ static int menu_count(void)
     return player_active() ? M_NOW + 1 : M_NOW;
 }
 
+static const short icon_bolt[] = {
+    140, 10, 50, 110, 125, 110, 95, 190, 190, 80, 115, 80, 140, 10, ICON_END
+};
 static const short icon_onthego[] = {
     20, 30, 150, 30, ICON_BREAK, 20, 85, 150, 85, ICON_BREAK, 20, 140, 110, 140, ICON_BREAK,
     145, 140, 215, 140, ICON_BREAK, 180, 105, 180, 175, ICON_END
@@ -360,11 +378,17 @@ static int playlist_albums(int pl, int *out)
     return n;
 }
 
+static int grid76_of = -1;
+
+static void forget_playlist_art(void)
+{
+    grid76_of = -1;
+}
+
 /* A playlist's cover: its first four albums in a grid, or its first album when it spans fewer. */
 static const px *playlist_art(int pl, int size)
 {
     static px grid32[32 * 32], grid76[76 * 76], grey[76 * 76];
-    static int grid76_of = -1;
     int albums[4], n, i;
     if (lib_playlist(pl)->art != NO_ART)
         return size == 32 ? lib_playlist_thumb(pl) : lib_playlist_art(pl, size);
@@ -799,7 +823,7 @@ static void draw_now(struct canvas *c, int xo)
         gfx_round_rect(c, xo + 36, 207, 270, 5, 3, C_WHITE, 56);
         gfx_round_rect(c, xo + 36, 207, 270 * pct / 100, 5, 3, C_WHITE, 255);
     } else {
-        elapsed = player_elapsed_ms();
+        elapsed = seeking ? seek_ms : player_elapsed_ms();
         length = player_length_ms();
         gfx_round_rect(c, xo + 14, 200, 292, 5, 3, C_WHITE, 56);
         if (length > 0)
@@ -828,6 +852,11 @@ static const char *setting_value(int i, char *buf, int size)
         else
             snprintf(buf, size, "%d seconds", secs);
         return buf;
+    case S_SLEEP:
+        if (!get_sleep_timer_active())
+            return "Off";
+        snprintf(buf, size, "%d min left", (get_sleep_timer() + 59) / 60);
+        return buf;
     case S_LIBRARY:
         j = lib_song_count();
         snprintf(buf, size, j == 1 ? "%d song" : "%d songs", j);
@@ -839,7 +868,7 @@ static const char *setting_value(int i, char *buf, int size)
 
 static void draw_settings(struct canvas *c, struct view *v, int xo, long now, bool *running)
 {
-    static const char *const titles[] = { "Accent Color", "Repeat", "Backlight", "Library", "About" };
+    static const char *const titles[] = { "Accent Color", "Repeat", "Backlight", "Sleep Timer", "Library", "About" };
     int i, py = anim_value(&v->pill, now, running) / 16;
     char buf[24];
     gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
@@ -873,6 +902,9 @@ static void change_setting(int i)
         global_settings.backlight_timeout = secs;
         backlight_set_timeout(secs);
         settings_save();
+    } else if (i == S_SLEEP) {
+        sleep_idx = get_sleep_timer_active() ? (sleep_idx + 1) % 5 : 1;
+        set_sleeptimer_duration(sleep_mins[sleep_idx]);
     }
 }
 
@@ -908,23 +940,35 @@ static void draw_toast(struct canvas *c, long now, bool *running)
 static void draw_bar(struct canvas *c, const char *title, bool solid)
 {
     int level = battery_level();
-    int bx = SCREEN_W - 28;
+    int bx = SCREEN_W - 28, gx = bx - 14;
+    bool charging = charger_inserted();
     if (solid)
         gfx_fill_alpha(c, 0, 0, SCREEN_W, BAR_H, C_BG, 220);
-    font_draw(c, &font_title, 11, 15, title, C_WHITE, SCREEN_W - 70);
+    font_draw(c, &font_title, 11, 15, title, C_WHITE, SCREEN_W - 80);
+    if (charging) {
+        gfx_icon(c, gx - 3, 5, 14, icon_bolt, 20, C_WHITE);
+        gx -= 14;
+    }
+    if (button_hold()) {
+        gfx_fill(c, gx + 1, 5, 1, 4, C_GREY);
+        gfx_fill(c, gx + 6, 5, 1, 4, C_GREY);
+        gfx_fill(c, gx + 2, 4, 4, 1, C_GREY);
+        gfx_round_rect(c, gx, 9, 8, 7, 1, C_GREY, 255);
+        gx -= 13;
+    }
     if (player_active()) {
         if (player_playing())
-            play_glyph(c, bx - 14, 7, 9, C_ACCENT);
+            play_glyph(c, gx, 7, 9, C_ACCENT);
         else {
-            gfx_fill(c, bx - 14, 7, 2, 8, C_GREY);
-            gfx_fill(c, bx - 10, 7, 2, 8, C_GREY);
+            gfx_fill(c, gx, 7, 2, 8, C_GREY);
+            gfx_fill(c, gx + 4, 7, 2, 8, C_GREY);
         }
     }
     if (level < 0)
         level = 100;
     gfx_round_rect(c, bx, 6, 18, 10, 3, C_WHITE, 140);
     gfx_round_rect(c, bx + 1, 7, 16, 8, 2, solid ? C_BG : RGB(0x1A1B1F), 255);
-    gfx_round_rect(c, bx + 2, 8, 2 + 12 * level / 100, 6, 1, C_WHITE, 255);
+    gfx_round_rect(c, bx + 2, 8, 2 + 12 * level / 100, 6, 1, charging ? C_CHARGE : C_WHITE, 255);
     gfx_fill_alpha(c, bx + 18, 9, 2, 4, C_WHITE, 140);
 }
 
@@ -1391,31 +1435,160 @@ static void hold_item(long now)
     }
 }
 
+static void seek_toast(void)
+{
+    char a[12], b[12], msg[40];
+    snprintf(msg, sizeof(msg), "%s / %s", fmt_time(a, seek_ms / 1000), fmt_time(b, player_length_ms() / 1000));
+    show_toast(msg);
+}
+
+static void seek_step(int dir, long now)
+{
+    long held = now - seek_t0, len = player_length_ms();
+    int rate = held < 150 ? 5 : held < 400 ? 15 : 40;
+    seek_ms += dir * (now - seek_last) * (1000 / HZ) * rate;
+    seek_last = now;
+    if (seek_ms < 0)
+        seek_ms = 0;
+    if (len > 1000 && seek_ms > len - 1000)
+        seek_ms = len - 1000;
+    if (stack[depth - 1].kind != V_NOW)
+        seek_toast();
+}
+
+static void shut_down(void)
+{
+    player_save(true);
+    gfx_fill(&frame, 0, 0, SCREEN_W, SCREEN_H, C_BLACK);
+    lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
+    lcd_update();
+    sys_poweroff();
+}
+
+static void hold_tick(long now)
+{
+    long b = press.btn;
+    if (b & BUTTON_SELECT) {
+        if (!press.held && now - press.t0 >= HOLD_TICKS) {
+            press.held = true;
+            if (!sheet.open)
+                hold_item(now);
+        }
+    } else if (b & BUTTON_PLAY) {
+        if (!press.held && now - press.t0 >= POWER_TICKS) {
+            press.held = true;
+            shut_down();
+        }
+    } else if (b & (BUTTON_LEFT | BUTTON_RIGHT)) {
+        if (!press.held && now - press.t0 >= HOLD_TICKS && player_active()) {
+            press.held = seeking = true;
+            seek_ms = player_elapsed_ms();
+            seek_last = seek_t0 = now;
+            player_seek_begin();
+        }
+        if (seeking)
+            seek_step(b & BUTTON_RIGHT ? 1 : -1, now);
+    }
+}
+
+static void tap(long b, long now)
+{
+    if (b & BUTTON_SELECT) {
+        if (sheet.open)
+            sheet_act(now);
+        else
+            select_item(now);
+    } else if (b & BUTTON_PLAY)
+        player_toggle();
+    else if (b & BUTTON_LEFT)
+        player_prev();
+    else if (b & BUTTON_RIGHT)
+        player_next();
+}
+
+static void draw_usb_screen(void)
+{
+    gfx_fill(&frame, 0, 0, SCREEN_W, SCREEN_H, C_BG);
+    gfx_round_rect(&frame, SCREEN_W / 2 - 30, 58, 60, 60, 16, C_ACCENT, 255);
+    gfx_icon(&frame, SCREEN_W / 2 - 14, 76, 28, icon_bolt, 26, C_WHITE);
+    font_draw_centered(&frame, &font_head, SCREEN_W / 2, 150, "Connected", C_WHITE, 280);
+    font_draw_centered(&frame, &font_sub, SCREEN_W / 2, 172, "Eject the iPod on your computer", C_GREY, 300);
+    font_draw_centered(&frame, &font_sub, SCREEN_W / 2, 188, "before you unplug it.", C_GREY, 300);
+    lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
+    lcd_update();
+}
+
+static void reset_ui(void)
+{
+    struct view *root = &stack[0];
+    memset(root, 0, sizeof(*root));
+    root->kind = V_MENU;
+    anim_set(&root->pill, (MENU_TOP + 1) * 16);
+    anim_set(&root->scroller, 0);
+    depth = visible = 1;
+    anim_set(&strip, 0);
+    np_opts = false;
+    sheet.open = false;
+    anim_set(&sheet.slide, 0);
+    np_bg_album = -1;
+    forget_playlist_art();
+}
+
+#ifdef SIMULATOR
+static long script_next(void);
+#endif
+
+/* Disk mode: the computer owns the disk until it's unplugged, then the library is read again. */
+static void usb_mode(void)
+{
+    intptr_t seqnum = button_get_data();
+    player_save(true);
+    playlist_shutdown();
+    call_storage_idle_notifys(true);
+    draw_usb_screen();
+    font_disable_all();
+    usb_acknowledge(SYS_USB_CONNECTED_ACK, seqnum);
+    while (button_get_w_tmo(HZ / 10) != SYS_USB_DISCONNECTED) {
+#ifdef SIMULATOR
+        script_next();
+#endif
+    }
+    font_enable_all();
+    lib_load();
+    player_resume_load();
+    reset_ui();
+}
+
 static void handle(long btn, long now)
 {
     if (btn & SYS_EVENT) {
+        if (btn == SYS_USB_CONNECTED) {
+            usb_mode();
+            return;
+        }
+        if ((btn == SYS_POWEROFF || btn == SYS_REBOOT) && battery_level_safe())
+            player_save(true);
         default_event_handler(btn);
         return;
     }
-    if (btn & BUTTON_SELECT) {
+    if (btn & (BUTTON_SELECT | BUTTON_PLAY | BUTTON_LEFT | BUTTON_RIGHT)) {
+        long b = btn & (BUTTON_SELECT | BUTTON_PLAY | BUTTON_LEFT | BUTTON_RIGHT);
         if (btn & BUTTON_REL) {
-            if (sel_down && !sel_held) {
-                if (sheet.open)
-                    sheet_act(now);
-                else
-                    select_item(now);
+            if (press.btn & b) {
+                if (seeking) {
+                    seeking = false;
+                    player_seek_end(seek_ms);
+                } else if (!press.held)
+                    tap(press.btn, now);
             }
-            sel_down = false;
+            press.btn = 0;
         } else if (btn & BUTTON_REPEAT) {
-            if (sel_down && !sel_held && now - sel_t0 >= HOLD_TICKS) {
-                sel_held = true;
-                if (!sheet.open)
-                    hold_item(now);
-            }
+            if (press.btn & b)
+                hold_tick(now);
         } else {
-            sel_down = true;
-            sel_held = false;
-            sel_t0 = now;
+            press.btn = b;
+            press.t0 = now;
+            press.held = false;
         }
         return;
     }
@@ -1439,12 +1612,6 @@ static void handle(long btn, long now)
         else
             pop(now);
     }
-    else if (btn & BUTTON_PLAY)
-        player_toggle();
-    else if (btn & BUTTON_LEFT)
-        player_prev();
-    else if (btn & BUTTON_RIGHT)
-        player_next();
 }
 
 #ifdef SIMULATOR
@@ -1452,7 +1619,7 @@ static void handle(long btn, long now)
 #include "file.h"
 #include "dir.h"
 
-/* SLEEVE_SCRIPT drives the simulator: u d (wheel), s (click), h (hold center), m p l r (buttons), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
+/* SLEEVE_SCRIPT drives the simulator: u d (wheel), s p l r (click), h P L R (hold), m, U (USB), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
 static const char *script;
 static long script_wait_until;
 static long script_pending[2];
@@ -1488,14 +1655,28 @@ static void save_shot(const char *name)
     close(fd);
 }
 
+void sim_trigger_usb(bool inserted);
+
+static long script_hold_btn, script_hold_until;
+
 static long script_next(void)
 {
     char tok[48];
     int n = 0;
+    long b;
     if (!script || TIME_BEFORE(current_tick, script_wait_until))
         return BUTTON_NONE;
+    if (script_hold_btn) {
+        b = script_hold_btn;
+        if (TIME_BEFORE(current_tick, script_hold_until)) {
+            script_wait_until = current_tick + 8;
+            return b | BUTTON_REPEAT;
+        }
+        script_hold_btn = 0;
+        return b | BUTTON_REL;
+    }
     if (script_n_pending) {
-        long b = script_pending[0];
+        b = script_pending[0];
         script_pending[0] = script_pending[1];
         script_n_pending--;
         return b;
@@ -1511,21 +1692,24 @@ static long script_next(void)
     tok[n] = 0;
     if (!strcmp(tok, "u")) return BUTTON_SCROLL_BACK;
     if (!strcmp(tok, "d")) return BUTTON_SCROLL_FWD;
-    if (!strcmp(tok, "s") || !strcmp(tok, "h")) {
-        bool hold = tok[0] == 'h';
-        script_pending[0] = hold ? BUTTON_SELECT | BUTTON_REPEAT : BUTTON_SELECT | BUTTON_REL;
-        script_pending[1] = BUTTON_SELECT | BUTTON_REL;
-        script_n_pending = hold ? 2 : 1;
-        if (hold)
-            script_wait_until = current_tick + HOLD_TICKS + 2;
-        return BUTTON_SELECT;
-    }
     if (!strcmp(tok, "m")) return BUTTON_MENU;
-    if (!strcmp(tok, "p")) return BUTTON_PLAY;
-    if (!strcmp(tok, "l")) return BUTTON_LEFT;
-    if (!strcmp(tok, "r")) return BUTTON_RIGHT;
     if (!strcmp(tok, "q")) exit(0);
-    if (tok[0] == 'w')
+    if (n == 1 && strchr("splrhPLR", tok[0])) {
+        char k = tok[0] | 0x20;
+        b = k == 's' || k == 'h' ? BUTTON_SELECT : k == 'p' ? BUTTON_PLAY : k == 'l' ? BUTTON_LEFT : BUTTON_RIGHT;
+        if (tok[0] == 'h' || (tok[0] >= 'A' && tok[0] <= 'Z')) {
+            script_hold_btn = b;
+            script_hold_until = current_tick + (tok[0] == 'h' ? HOLD_TICKS + 6 : tok[0] == 'P' ? POWER_TICKS + 10 : 300);
+            script_wait_until = current_tick + 8;
+        } else {
+            script_pending[0] = b | BUTTON_REL;
+            script_n_pending = 1;
+        }
+        return b;
+    }
+    if (!strcmp(tok, "U"))
+        sim_trigger_usb(!usb_inserted());
+    else if (tok[0] == 'w')
         script_wait_until = current_tick + atoi(tok + 1);
     else if (!strncmp(tok, "shot:", 5))
         save_shot(tok + 5);
@@ -1539,13 +1723,9 @@ void sleeve_main(void)
     canvas_init(&frame, frame_buf, SCREEN_W, SCREEN_H);
     lib_load();
     load_settings();
-    memset(root, 0, sizeof(*root));
-    root->kind = V_MENU;
-    root->count = menu_count();
-    anim_set(&root->pill, (MENU_TOP + 1) * 16);
-    anim_set(&root->scroller, 0);
-    depth = visible = 1;
-    anim_set(&strip, 0);
+    player_resume_load();
+    global_settings.show_shutdown_message = false;
+    reset_ui();
     lcd_set_viewport(NULL);
 #ifdef SIMULATOR
     script = getenv("SLEEVE_SCRIPT");
@@ -1553,15 +1733,18 @@ void sleeve_main(void)
 
     for (;;) {
         long now = current_tick, btn;
-        bool busy;
+        bool busy = false;
+        player_tick();
         root->count = menu_count();
         if (root->sel >= root->count) {
             root->sel = root->count - 1;
             anim_set(&root->pill, (MENU_TOP + root->sel * MENU_ROW_H + 1) * 16);
         }
-        busy = render(now);
-        lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
-        lcd_update();
+        if (is_backlight_on(true) && lcd_active()) {
+            busy = render(now);
+            lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
+            lcd_update();
+        }
 #ifdef SIMULATOR
         if (script) {
             btn = script_next();
@@ -1569,7 +1752,7 @@ void sleeve_main(void)
                 btn = button_get_w_tmo(1);
         } else
 #endif
-        btn = button_get_w_tmo(busy ? 1 : player_active() ? HZ / 5 : HZ);
+        btn = button_get_w_tmo(busy || seeking ? 1 : player_active() ? HZ / 5 : HZ);
         if (btn != BUTTON_NONE)
             handle(btn, current_tick);
     }
