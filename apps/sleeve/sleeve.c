@@ -204,6 +204,10 @@ static const short icon_repeat[] = {
     30, 112, 30, 82, 40, 58, 60, 46, 200, 46, ICON_BREAK, 176, 22, 202, 46, 176, 70, ICON_BREAK,
     210, 88, 210, 118, 200, 142, 180, 154, 40, 154, ICON_BREAK, 64, 130, 38, 154, 64, 178, ICON_END
 };
+static const short icon_speaker[] = {
+    30, 75, 70, 75, 120, 35, 120, 165, 70, 125, 30, 125, 30, 75, ICON_BREAK,
+    160, 70, 175, 100, 160, 130, ICON_BREAK, 190, 45, 215, 100, 190, 155, ICON_END
+};
 static const short icon_repeat_one[] = {
     30, 112, 30, 82, 40, 58, 60, 46, 200, 46, ICON_BREAK, 176, 22, 202, 46, 176, 70, ICON_BREAK,
     210, 88, 210, 118, 200, 142, 180, 154, 40, 154, ICON_BREAK, 64, 130, 38, 154, 64, 178, ICON_BREAK,
@@ -476,10 +480,10 @@ static void build_np_background(int album)
 
 static void draw_now(struct canvas *c, int xo)
 {
-    int song = player_song(), next = player_next_song();
+    int song = player_song();
     const struct lib_song *s;
-    char el[12], rem[13], pos[48], upnext[160];
-    int i;
+    char el[12], rem[13], pos[48];
+    int i, lines;
     long elapsed, length;
 
     if (song < 0) {
@@ -491,23 +495,23 @@ static void draw_now(struct canvas *c, int xo)
     if (np_bg_album != s->album)
         build_np_background(s->album);
     gfx_blit(c, xo, 0, np_bg, SCREEN_W, SCREEN_H);
-    art_with_shadow(c, xo + 14, 34, lib_art116(s->album), 116, 10);
+    art_with_shadow(c, xo + 14, 30, lib_art152(s->album), 152, 12);
 
     snprintf(pos, sizeof(pos), "%d of %d", player_position() + 1, player_queue_length());
-    i = font_draw(c, &font_small, xo + 144, 48, pos, RGB(0xB4B6BB), 120) + 7;
+    i = font_draw(c, &font_small, xo + 180, 46, pos, RGB(0xB4B6BB), 128) + 7;
     if (player_shuffled()) {
-        gfx_icon(c, i, 39, 13, icon_shuffle, 22, RGB(0xB4B6BB));
+        gfx_icon(c, i, 37, 13, icon_shuffle, 22, RGB(0xB4B6BB));
         i += 19;
     }
     if (player_repeat()) {
-        gfx_icon(c, i, 39, 13, player_repeat() == 2 ? icon_repeat_one : icon_repeat, 22, RGB(0xB4B6BB));
+        gfx_icon(c, i, 37, 13, player_repeat() == 2 ? icon_repeat_one : icon_repeat, 22, RGB(0xB4B6BB));
         i += 19;
     }
     if (lib_starred(song))
-        heart(c, i, 40, 11, C_ACCENT);
-    font_draw(c, &font_np, xo + 144, 70, lib_str(s->title), C_WHITE, 164);
-    font_draw(c, &font_title, xo + 144, 89, lib_str(s->artist), RGB(0xE6E7E9), 164);
-    font_draw(c, &font_sub, xo + 144, 105, lib_str(lib_album(s->album)->title), RGB(0xB4B6BB), 164);
+        heart(c, i, 38, 11, C_ACCENT);
+    lines = font_draw_wrapped(c, &font_np, xo + 180, 70, lib_str(s->title), C_WHITE, 128, 21, 3);
+    font_draw(c, &font_title, xo + 180, 70 + lines * 21 + 1, lib_str(s->artist), RGB(0xE6E7E9), 128);
+    font_draw(c, &font_sub, xo + 180, 70 + lines * 21 + 17, lib_str(lib_album(s->album)->title), RGB(0xB4B6BB), 128);
 
     if (np_opts) {
         bool on[3];
@@ -517,41 +521,33 @@ static void draw_now(struct canvas *c, int xo)
         for (i = 0; i < 3; i++) {
             int x = xo + 14 + i * 99;
             if (i == opt_sel)
-                gfx_round_rect(c, x - 2, 158, 98, 32, 16, C_WHITE, 255);
-            gfx_round_rect(c, x, 160, 94, 28, 14, on[i] ? C_ACCENT : RGB(0x2A2B30), 255);
+                gfx_round_rect(c, x - 2, 194, 98, 32, 16, C_WHITE, 255);
+            gfx_round_rect(c, x, 196, 94, 28, 14, on[i] ? C_ACCENT : RGB(0x2A2B30), 255);
             if (i == 0)
-                gfx_icon(c, x + 36, 165, 22, icon_shuffle, 18, C_WHITE);
+                gfx_icon(c, x + 36, 201, 22, icon_shuffle, 18, C_WHITE);
             else if (i == 1)
-                gfx_icon(c, x + 36, 165, 22, player_repeat() == 2 ? icon_repeat_one : icon_repeat, 18, C_WHITE);
+                gfx_icon(c, x + 36, 201, 22, player_repeat() == 2 ? icon_repeat_one : icon_repeat, 18, C_WHITE);
             else
-                heart(c, x + 38, 166, 18, C_WHITE);
+                heart(c, x + 38, 202, 18, C_WHITE);
         }
     } else if (TIME_BEFORE(current_tick, volume_until)) {
         int lo = sound_min(SOUND_VOLUME), hi = sound_max(SOUND_VOLUME);
         int pct = hi > lo ? (global_status.volume - lo) * 100 / (hi - lo) : 0;
-        font_draw(c, &font_small, xo + 14, 172, "VOL", RGB(0xB4B6BB), 0);
-        gfx_round_rect(c, xo + 40, 166, 266, 4, 2, C_WHITE, 56);
-        gfx_round_rect(c, xo + 40, 166, 266 * pct / 100, 4, 2, C_WHITE, 255);
+        gfx_icon(c, xo + 14, 202, 14, icon_speaker, 18, RGB(0xB4B6BB));
+        gfx_round_rect(c, xo + 36, 207, 270, 5, 3, C_WHITE, 56);
+        gfx_round_rect(c, xo + 36, 207, 270 * pct / 100, 5, 3, C_WHITE, 255);
     } else {
         elapsed = player_elapsed_ms();
         length = player_length_ms();
-        gfx_round_rect(c, xo + 14, 166, 292, 4, 2, C_WHITE, 56);
+        gfx_round_rect(c, xo + 14, 200, 292, 5, 3, C_WHITE, 56);
         if (length > 0)
-            gfx_round_rect(c, xo + 14, 166, (int)(292 * (elapsed / 100) / (length / 100 ? length / 100 : 1)), 4, 2, C_WHITE, 255);
+            gfx_round_rect(c, xo + 14, 200, (int)(292 * (elapsed / 100) / (length / 100 ? length / 100 : 1)), 5, 3, C_WHITE, 255);
         fmt_time(el, elapsed / 1000);
         rem[0] = '-';
         fmt_time(rem + 1, (length - elapsed) / 1000);
-        font_draw(c, &font_small, xo + 14, 186, el, RGB(0xB4B6BB), 0);
-        font_draw(c, &font_small, xo + 306 - font_width(&font_small, rem), 186, rem, RGB(0xB4B6BB), 0);
+        font_draw(c, &font_small, xo + 14, 222, el, RGB(0xB4B6BB), 0);
+        font_draw(c, &font_small, xo + 306 - font_width(&font_small, rem), 222, rem, RGB(0xB4B6BB), 0);
     }
-
-    gfx_round_rect(c, xo + 14, 200, 292, 26, 13, C_WHITE, 30);
-    font_draw(c, &font_small, xo + 26, 217, "UP NEXT", RGB(0xB4B6BB), 0);
-    if (next >= 0)
-        snprintf(upnext, sizeof(upnext), "%s · %s", lib_str(lib_song(next)->title), lib_str(lib_song(next)->artist));
-    else
-        snprintf(upnext, sizeof(upnext), "End of queue");
-    font_draw(c, &font_sub, xo + 82, 217, upnext, C_WHITE, 214);
 }
 
 static void draw_bar(struct canvas *c, const char *title, bool solid)

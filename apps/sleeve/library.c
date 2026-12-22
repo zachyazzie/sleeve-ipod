@@ -27,7 +27,8 @@
 #define T76 (76 * 76)
 #define T116 (116 * 116)
 #define TBLUR (40 * 30)
-#define ART_REC (T32 + T76 + T116 + TBLUR)
+#define T152 (152 * 152)
+#define ART_REC (T32 + T76 + T116 + TBLUR + T152)
 #define ART_CACHE 6
 
 struct lib_header {
@@ -50,10 +51,11 @@ struct art_slot {
     unsigned long used;
     px a76[T76];
     px a116[T116];
+    px a152[T152];
 };
 static struct art_slot cache[ART_CACHE];
 static unsigned long use_clock;
-static px blank76[T76], blank116[T116];
+static px blank76[T76], blank116[T116], blank152[T152];
 
 static bool read_at(int fd, long off, void *dst, long len)
 {
@@ -144,7 +146,7 @@ bool lib_load(void)
     }
     close(fd);
     hdr = (const struct lib_header *)lib_buf;
-    if (memcmp(hdr->magic, "SLVL", 4) || hdr->version != 1 || hdr->n_albums > MAX_ALBUMS) {
+    if (memcmp(hdr->magic, "SLVL", 4) || hdr->version != 2 || hdr->n_albums > MAX_ALBUMS) {
         hdr = NULL;
         return false;
     }
@@ -202,7 +204,8 @@ static struct art_slot *load_large(int album)
     if (fd < 0)
         return NULL;
     rec = ART_HEADER + (long)album * ART_REC * 2 + T32 * 2;
-    if (!read_at(fd, rec, slot->a76, T76 * 2) || !read_at(fd, rec + T76 * 2, slot->a116, T116 * 2)) {
+    if (!read_at(fd, rec, slot->a76, T76 * 2) || !read_at(fd, rec + T76 * 2, slot->a116, T116 * 2) ||
+        !read_at(fd, rec + (long)(T76 + T116 + TBLUR) * 2, slot->a152, T152 * 2)) {
         close(fd);
         return NULL;
     }
@@ -222,4 +225,10 @@ const px *lib_art116(int album)
 {
     struct art_slot *s = load_large(album);
     return s ? s->a116 : blank116;
+}
+
+const px *lib_art152(int album)
+{
+    struct art_slot *s = load_large(album);
+    return s ? s->a152 : blank152;
 }

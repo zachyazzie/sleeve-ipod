@@ -38,6 +38,8 @@ extern const struct sleeve_font font_title, font_menu, font_row, font_sub, font_
 int font_width(const struct sleeve_font *f, const char *s);
 /* Draws s with its baseline at y; cuts it with an ellipsis past max_w (0 = no limit). Returns the pen x. */
 int font_draw(struct canvas *c, const struct sleeve_font *f, int x, int y, const char *s, px color, int max_w);
+/* Word-wraps s into at most max_lines lines of line_h; the last one is cut with an ellipsis. Returns the lines used. */
+int font_draw_wrapped(struct canvas *c, const struct sleeve_font *f, int x, int y, const char *s, px color, int max_w, int line_h, int max_lines);
 void font_draw_centered(struct canvas *c, const struct sleeve_font *f, int cx, int y, const char *s, px color, int max_w);
 
 #endif

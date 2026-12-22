@@ -59,5 +59,6 @@ const px *lib_thumb(int album);
 const px *lib_blur(int album);
 const px *lib_art76(int album);
 const px *lib_art116(int album);
+const px *lib_art152(int album);
 
 #endif

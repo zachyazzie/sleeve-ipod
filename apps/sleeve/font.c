@@ -15,6 +15,7 @@
  * KIND, either express or implied.
  *
  ****************************************************************************/
+#include <string.h>
 #include "sleeve/font.h"
 #include "sleeve/fonts.h"
 
@@ -100,4 +101,40 @@ void font_draw_centered(struct canvas *c, const struct sleeve_font *f, int cx, i
     if (max_w > 0 && w > max_w)
         w = max_w;
     font_draw(c, f, cx - w / 2, y, s, color, max_w);
+}
+
+int font_draw_wrapped(struct canvas *c, const struct sleeve_font *f, int x, int y, const char *s, px color, int max_w, int line_h, int max_lines)
+{
+    char line[160];
+    int lines = 0;
+    while (*s && lines < max_lines) {
+        const char *p = s, *brk = NULL;
+        int used = 0, n;
+        if (lines == max_lines - 1) {
+            font_draw(c, f, x, y + lines * line_h, s, color, max_w);
+            return lines + 1;
+        }
+        while (*p) {
+            const char *q = p;
+            used += f->glyphs[glyph_index(next_cp(&q))].adv16;
+            if (used > max_w * 16)
+                break;
+            if (*q == ' ' || !*q)
+                brk = q;
+            p = q;
+        }
+        if (!*p)
+            brk = p;
+        if (!brk)
+            brk = p > s ? p : s + 1;
+        n = brk - s < (int)sizeof(line) - 1 ? (int)(brk - s) : (int)sizeof(line) - 1;
+        memcpy(line, s, n);
+        line[n] = 0;
+        font_draw(c, f, x, y + lines * line_h, line, color, max_w);
+        lines++;
+        s = brk;
+        while (*s == ' ')
+            s++;
+    }
+    return lines;
 }

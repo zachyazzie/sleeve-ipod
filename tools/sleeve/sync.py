@@ -14,8 +14,8 @@ import urllib.request
 
 LIB_MAGIC = b"SLVL"
 ART_MAGIC = b"SLVA"
-VERSION = 1
-ART_SIZES = [(32, 32), (76, 76), (116, 116), (40, 30)]
+VERSION = 2
+ART_SIZES = [(32, 32), (76, 76), (116, 116), (40, 30), (152, 152)]
 
 
 class Subsonic:
