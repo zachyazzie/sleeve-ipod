@@ -366,18 +366,55 @@ static int draw_album(struct canvas *c, struct view *v, int xo, long now, bool *
     return scroll;
 }
 
+static void quadrant_color(const px *src, int qx, int qy, int out[3])
+{
+    long r = 0, g = 0, b = 0;
+    int x, y, n = 0, lum;
+    for (y = qy * 15; y < qy * 15 + 15; y++) {
+        for (x = qx * 20; x < qx * 20 + 20; x++) {
+            px p = src[y * 40 + x];
+            r += ((p >> 11) & 31) * 255 / 31;
+            g += ((p >> 5) & 63) * 255 / 63;
+            b += (p & 31) * 255 / 31;
+            n++;
+        }
+    }
+    out[0] = r / n;
+    out[1] = g / n;
+    out[2] = b / n;
+    lum = (54 * out[0] + 183 * out[1] + 19 * out[2]) >> 8;
+    if (lum > 82) {
+        out[0] = out[0] * 82 / lum;
+        out[1] = out[1] * 82 / lum;
+        out[2] = out[2] * 82 / lum;
+    }
+}
+
 static void build_np_background(int album)
 {
+    static const unsigned char bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     const px *src = lib_blur(album);
-    int x, y;
+    int corner[4][3], x, y, ch;
+    quadrant_color(src, 0, 0, corner[0]);
+    quadrant_color(src, 1, 0, corner[1]);
+    quadrant_color(src, 0, 1, corner[2]);
+    quadrant_color(src, 1, 1, corner[3]);
     for (y = 0; y < SCREEN_H; y++) {
-        int sy = y * 29 * 256 / (SCREEN_H - 1), y0 = sy >> 8, fy = sy & 255, y1 = y0 < 29 ? y0 + 1 : 29;
-        unsigned shade = 77 + (y * (184 - 77)) / SCREEN_H;
+        int fy = y * 256 / (SCREEN_H - 1);
+        int keep = 230 - y * 150 / SCREEN_H;
         for (x = 0; x < SCREEN_W; x++) {
-            int sx = x * 39 * 256 / (SCREEN_W - 1), x0 = sx >> 8, fx = sx & 255, x1 = x0 < 39 ? x0 + 1 : 39;
-            px top = px_mix(src[y0 * 40 + x0], src[y0 * 40 + x1], fx);
-            px bot = px_mix(src[y1 * 40 + x0], src[y1 * 40 + x1], fx);
-            np_bg[y * SCREEN_W + x] = px_blend(px_mix(top, bot, fy), RGB(0x08090B), shade);
+            int fx = x * 256 / (SCREEN_W - 1), c[3];
+            int d = bayer[y & 3][x & 3];
+            for (ch = 0; ch < 3; ch++) {
+                int top = corner[0][ch] + (corner[1][ch] - corner[0][ch]) * fx / 256;
+                int bot = corner[2][ch] + (corner[3][ch] - corner[2][ch]) * fx / 256;
+                int v = top + (bot - top) * fy / 256;
+                c[ch] = 9 + (v - 9) * keep / 256;
+            }
+            c[0] = (c[0] + d / 2) >> 3;
+            c[1] = (c[1] + d / 4) >> 2;
+            c[2] = (c[2] + d / 2) >> 3;
+            np_bg[y * SCREEN_W + x] = (px)(((c[0] > 31 ? 31 : c[0]) << 11) | ((c[1] > 63 ? 63 : c[1]) << 5) | (c[2] > 31 ? 31 : c[2]));
         }
     }
     np_bg_album = album;
