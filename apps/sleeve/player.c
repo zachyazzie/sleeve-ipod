@@ -83,28 +83,43 @@ bool player_shuffled(void)
     return shuffled;
 }
 
+static void keep_only_current(void)
+{
+    struct playlist_info *pl = playlist_get_current();
+    int raw;
+    for (raw = playlist_amount() - 1; raw >= 0; raw--)
+        if (raw != pl->index)
+            playlist_delete(NULL, raw);
+}
+
 void player_set_shuffle(bool on)
 {
-    int i, cur = player_song(), start = 0;
-    unsigned long elapsed = player_elapsed_ms();
+    int i, cur = player_song(), pos = 0;
     if (cur < 0 || on == shuffled)
         return;
     shuffled = on;
+    keep_only_current();
     if (on) {
         queue[0] = cur;
-        for (i = 0, start = 1; i < q_len; i++)
+        for (i = 0, pos = 1; i < q_len; i++)
             if (orig[i] != cur)
-                queue[start++] = orig[i];
+                queue[pos++] = orig[i];
         shuffle_tail(1);
-        start = 0;
+        for (i = 1; i < q_len; i++)
+            playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_INSERT_LAST, false, false);
     } else {
         for (i = 0; i < q_len; i++) {
             queue[i] = orig[i];
             if (orig[i] == cur)
-                start = i;
+                pos = i;
         }
+        for (i = pos - 1; i >= 0; i--)
+            playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_PREPEND, false, false);
+        for (i = pos + 1; i < q_len; i++)
+            playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_INSERT_LAST, false, false);
     }
-    load_queue(start, elapsed);
+    playlist_sync(NULL);
+    audio_flush_and_reload_tracks();
 }
 
 int player_repeat(void)
