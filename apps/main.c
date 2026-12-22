@@ -61,6 +61,7 @@
 #include "talk.h"
 #include "plugin.h"
 #include "misc.h"
+#include "sleeve/sleeve.h"
 #include "dircache.h"
 #ifdef HAVE_TAGCACHE
 #include "tagcache.h"
@@ -243,8 +244,8 @@ int main(void)
     validate_start_directory_init();
     /* no calls INIT_ATTR functions after this point anymore!
      * see definition of INIT_ATTR in config.h */
-    CHART(">root_menu");
-    root_menu();
+    CHART(">sleeve_main");
+    sleeve_main();
 }
 
 /* The disk isn't ready at boot, rblogo is stored in bin and erased after boot */

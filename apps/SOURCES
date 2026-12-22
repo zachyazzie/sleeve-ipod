@@ -16,6 +16,9 @@ gesture.c
 #endif
 language.c
 main.c
+sleeve/sleeve.c
+sleeve/gfx.c
+sleeve/font.c
 menu.c
 menus/menu_common.c
 menus/display_menu.c
