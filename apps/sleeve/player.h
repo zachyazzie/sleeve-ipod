@@ -21,6 +21,7 @@
 #include <stdbool.h>
 
 void player_play(const int *songs, int n, int start, bool shuffle);
+void player_add(const int *songs, int n, bool next);
 bool player_active(void);
 bool player_playing(void);
 int player_song(void);

@@ -15,6 +15,7 @@
  * KIND, either express or implied.
  *
  ****************************************************************************/
+#include <string.h>
 #include "config.h"
 #include "kernel.h"
 #include "audio.h"
@@ -76,6 +77,38 @@ void player_play(const int *songs, int n, int start, bool shuffle)
         start = 0;
     }
     load_queue(start, 0);
+}
+
+/* Queues songs right after the playing one, or at the end; with nothing playing it plays them. */
+void player_add(const int *songs, int n, bool next)
+{
+    int i, pos = player_position(), opos = 0;
+    if (pos < 0 || !(audio_status() & AUDIO_STATUS_PLAY)) {
+        player_play(songs, n, 0, false);
+        return;
+    }
+    if (n > MAX_QUEUE - q_len)
+        n = MAX_QUEUE - q_len;
+    if (n <= 0)
+        return;
+    if (next) {
+        while (opos < q_len && orig[opos] != queue[pos])
+            opos++;
+        memmove(&queue[pos + 1 + n], &queue[pos + 1], (q_len - pos - 1) * sizeof(int));
+        memmove(&orig[opos + 1 + n], &orig[opos + 1], (q_len - opos - 1) * sizeof(int));
+        memcpy(&queue[pos + 1], songs, n * sizeof(int));
+        memcpy(&orig[opos + 1], songs, n * sizeof(int));
+    } else {
+        memcpy(&queue[q_len], songs, n * sizeof(int));
+        memcpy(&orig[q_len], songs, n * sizeof(int));
+    }
+    q_len += n;
+    playlist_batch(true);
+    for (i = next ? n - 1 : 0; next ? i >= 0 : i < n; i += next ? -1 : 1)
+        playlist_insert_track(NULL, lib_str(lib_song(songs[i])->path),
+                              next ? PLAYLIST_INSERT_FIRST : PLAYLIST_INSERT_LAST, false, false);
+    playlist_sync(NULL);
+    playlist_batch(false);
 }
 
 bool player_shuffled(void)

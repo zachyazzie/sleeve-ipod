@@ -59,6 +59,12 @@ int lib_playlist_count(void);
 const struct lib_playlist *lib_playlist(int i);
 int lib_playlist_song(const struct lib_playlist *p, int i);
 
+int lib_otg_count(void);
+int lib_otg_song(int i);
+int lib_otg_add(const int *songs, int n);
+void lib_otg_remove(int i);
+void lib_otg_clear(void);
+
 bool lib_starred(int song);
 int lib_starred_count(void);
 void lib_set_starred(int song, bool on);

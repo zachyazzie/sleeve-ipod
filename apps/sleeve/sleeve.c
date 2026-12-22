@@ -17,6 +17,7 @@
  ****************************************************************************/
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "config.h"
 #include "kernel.h"
 #include "button.h"
@@ -25,6 +26,9 @@
 #include "misc.h"
 #include "settings.h"
 #include "sound.h"
+#include "backlight.h"
+#include "file.h"
+#include "string-extra.h"
 #include "sleeve/sleeve.h"
 #include "sleeve/gfx.h"
 #include "sleeve/font.h"
@@ -36,8 +40,10 @@
 #define C_TERT   RGB(0x6D7179)
 #define C_WHITE  RGB(0xFFFFFF)
 #define C_BLACK  RGB(0x000000)
-#define C_ACCENT RGB(0x3B82F6)
-#define C_ONSUB  RGB(0xD5E3FD)
+#define C_ACCENT accent_color
+#define C_ONSUB  onsub_color
+#define C_DANGER RGB(0xFF6B6B)
+#define C_SHEET  RGB(0x1E2025)
 
 #define BAR_H 22
 #define MENU_ROW_H 23
@@ -64,10 +70,42 @@ struct anim {
     int ticks;
 };
 
-enum { V_MENU, V_PLAYLISTS, V_ALBUMS, V_ARTISTS, V_SONGS, V_ALBUM, V_PLAYLIST, V_NOW };
-enum { M_PLAYLISTS, M_ARTISTS, M_ALBUMS, M_SONGS, M_SHUFFLE, M_NOW };
+enum { V_MENU, V_PLAYLISTS, V_ALBUMS, V_ARTISTS, V_SONGS, V_ALBUM, V_PLAYLIST, V_SETTINGS, V_NOW };
+enum { M_PLAYLISTS, M_ARTISTS, M_ALBUMS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_NOW };
 
-static const char *const menu_titles[] = { "Playlists", "Artists", "Albums", "Songs", "Shuffle Songs", "Now Playing" };
+static const char *const menu_titles[] = { "Playlists", "Artists", "Albums", "Songs", "Shuffle Songs", "Settings", "Now Playing" };
+
+#define PL_FAVORITES (-1)
+#define PL_ONTHEGO (-2)
+#define SET_ROW_H 30
+#define SHEET_ROW_H 28
+#define SHEET_TICKS 18
+#define TOAST_TICKS 150
+#define HOLD_TICKS 50
+#define SETTINGS_FILE SLEEVE_DIR "/settings.txt"
+
+static const struct { const char *name; unsigned long hex; } accents[] = {
+    { "Blue", 0x3B82F6 }, { "Green", 0x16A34A }, { "Pink", 0xEC4899 },
+    { "Orange", 0xF97316 }, { "Purple", 0x8B5CF6 }, { "Red", 0xEF4444 },
+};
+#define N_ACCENTS ((int)(sizeof(accents) / sizeof(accents[0])))
+static int accent_idx, art_gen = 1;
+static px accent_color = RGB(0x3B82F6), onsub_color = RGB(0xD5E3FD);
+
+enum { S_ACCENT, S_REPEAT, S_BACKLIGHT, S_LIBRARY, S_ABOUT, S_COUNT };
+static const int backlight_secs[] = { 10, 30, 60, 0 };
+
+enum { A_PLAY_NEXT, A_PLAY_LAST, A_ADD_OTG, A_REMOVE_OTG, A_FAV_ADD, A_FAV_REMOVE, A_GO_ALBUM, A_GO_ARTIST,
+       A_CLEAR_ASK, A_CLEAR, A_CANCEL };
+static const char *const action_labels[] = {
+    "Play Next", "Play Last", "Add to On-The-Go", "Remove from On-The-Go", "Add to Favorites",
+    "Remove from Favorites", "Go to Album", "Go to Artist", "Clear On-The-Go…", "Clear", "Cancel",
+};
+enum { T_SONG, T_ALBUM, T_ARTIST, T_PLAYLIST };
+#define F_QUEUE 1
+#define F_ALBUM 2
+#define F_ARTIST 4
+#define SHEET_MAX 6
 
 struct view {
     int kind, arg;
@@ -94,6 +132,53 @@ static long opts_until;
 
 static px np_bg[SCREEN_W * SCREEN_H];
 static int np_bg_album = -1;
+
+static struct {
+    bool open;
+    int n, sel, target, id, otg_index;
+    int acts[SHEET_MAX];
+    char title[64];
+    struct anim slide, pill;
+} sheet;
+static char toast[40];
+static long toast_until;
+static bool sel_down, sel_held;
+static long sel_t0;
+
+static void set_accent(int i)
+{
+    accent_idx = (i % N_ACCENTS + N_ACCENTS) % N_ACCENTS;
+    accent_color = RGB(accents[accent_idx].hex);
+    onsub_color = px_mix(accent_color, RGB(0xFFFFFF), 205);
+    art_gen++;
+}
+
+static void load_settings(void)
+{
+    char line[32];
+    int fd = open(SETTINGS_FILE, O_RDONLY);
+    if (fd < 0)
+        return;
+    while (read_line(fd, line, sizeof(line)) > 0)
+        if (!strncmp(line, "accent=", 7))
+            set_accent(atoi(line + 7));
+    close(fd);
+}
+
+static void save_settings(void)
+{
+    int fd = open(SETTINGS_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+    fdprintf(fd, "accent=%d\n", accent_idx);
+    close(fd);
+}
+
+static void show_toast(const char *msg)
+{
+    strlcpy(toast, msg, sizeof(toast));
+    toast_until = current_tick + TOAST_TICKS;
+}
 
 static int ease_out(int t1024)
 {
@@ -130,6 +215,15 @@ static int menu_count(void)
 {
     return player_active() ? M_NOW + 1 : M_NOW;
 }
+
+static const short icon_onthego[] = {
+    20, 30, 150, 30, ICON_BREAK, 20, 85, 150, 85, ICON_BREAK, 20, 140, 110, 140, ICON_BREAK,
+    145, 140, 215, 140, ICON_BREAK, 180, 105, 180, 175, ICON_END
+};
+static const short icon_sliders[] = {
+    20, 40, 220, 40, ICON_BREAK, 20, 100, 220, 100, ICON_BREAK, 20, 160, 220, 160, ICON_BREAK,
+    70, 15, 70, 65, ICON_BREAK, 160, 75, 160, 125, ICON_BREAK, 100, 135, 100, 185, ICON_END
+};
 
 static px tint_of(int album)
 {
@@ -292,20 +386,29 @@ static const px *playlist_art(int pl, int size)
     return grid76;
 }
 
-static const px *favorites_art(int size)
+enum { B_FAVORITES, B_ONTHEGO, B_SETTINGS };
+
+static const px *badge_art(int kind, int size)
 {
-    static px buf32[32 * 32], buf76[76 * 76], buf116[116 * 116];
-    static bool made[3];
-    int k = size == 32 ? 0 : size == 76 ? 1 : 2, hw;
-    px *buf = k == 0 ? buf32 : k == 1 ? buf76 : buf116;
+    static px b32[3][32 * 32], b76[3][76 * 76], b116[3][116 * 116];
+    static int made[3][3];
+    int k = size == 32 ? 0 : size == 76 ? 1 : 2, hw = size * 2 / 5 > 32 ? 32 : size * 2 / 5;
+    px *buf = k == 0 ? b32[kind] : k == 1 ? b76[kind] : b116[kind];
     struct canvas t;
-    if (!made[k]) {
-        canvas_init(&t, buf, size, size);
-        gfx_vgradient(&t, 0, 0, size, size, px_mix(C_ACCENT, C_WHITE, 31), px_mix(C_ACCENT, C_BLACK, 140));
-        hw = size * 2 / 5 > 32 ? 32 : size * 2 / 5;
+    if (made[kind][k] == art_gen)
+        return buf;
+    canvas_init(&t, buf, size, size);
+    if (kind == B_SETTINGS)
+        gfx_vgradient(&t, 0, 0, size, size, RGB(0x4A4E56), RGB(0x24272C));
+    else
+        gfx_vgradient(&t, 0, 0, size, size, px_mix(C_ACCENT, C_WHITE, kind == B_ONTHEGO ? 80 : 31),
+                      px_mix(C_ACCENT, C_BLACK, 140));
+    if (kind == B_FAVORITES)
         heart(&t, (size - hw) / 2, (size - hw * 10 / 11) / 2 + 1, hw, C_WHITE);
-        made[k] = true;
-    }
+    else
+        gfx_icon(&t, (size - hw) / 2, (size - hw * 20 / 24) / 2, hw, kind == B_ONTHEGO ? icon_onthego : icon_sliders,
+                 14 + hw / 2, C_WHITE);
+    made[kind][k] = art_gen;
     return buf;
 }
 
@@ -341,7 +444,10 @@ static void draw_menu(struct canvas *c, struct view *v, int xo, long now, bool *
         if (lib_playlist_count() > 0)
             n_pl = playlist_albums(0, pl_albums);
         tint = n_pl ? tint_of(pl_albums[0]) : px_mix(C_ACCENT, C_BLACK, 90);
-        snprintf(subbuf, sizeof(subbuf), "%d playlists", lib_playlist_count() + 1);
+        snprintf(subbuf, sizeof(subbuf), "%d playlists", lib_playlist_count() + 2);
+        sub = subbuf;
+    } else if (v->sel == M_SETTINGS) {
+        snprintf(subbuf, sizeof(subbuf), "Accent: %s", accents[accent_idx].name);
         sub = subbuf;
     } else if (n_albums > 0) {
         int a = lib_album_by_title(0);
@@ -362,7 +468,9 @@ static void draw_menu(struct canvas *c, struct view *v, int xo, long now, bool *
             for (i = 0; i < 4; i++)
                 blit_crop(c, rx + 15 + (i % 2) * 62, 34 + (i / 2) * 62, lib_art76(pl_albums[i]), 76, 58, 58, 6);
         } else
-            art_with_shadow(c, rx + 17, 36, n_pl ? lib_art116(pl_albums[0]) : favorites_art(116), 116, 10);
+            art_with_shadow(c, rx + 17, 36, n_pl ? lib_art116(pl_albums[0]) : badge_art(B_FAVORITES, 116), 116, 10);
+    } else if (v->sel == M_SETTINGS) {
+        art_with_shadow(c, rx + 17, 36, badge_art(B_SETTINGS, 116), 116, 10);
     } else if (n_albums > 0) {
         if (v->sel == M_ALBUMS || v->sel == M_SONGS) {
             for (i = 0; i < 4; i++) {
@@ -397,9 +505,9 @@ static void list_row(struct view *v, int i, const px **art, bool *round, const c
             *sub = lib_str(a->artist);
     } else if (v->kind == V_PLAYLISTS) {
         static char n[16];
-        int count = i == 0 ? lib_starred_count() : (int)lib_playlist(i - 1)->n_songs;
-        *art = i == 0 ? favorites_art(32) : playlist_art(i - 1, 32);
-        *title = i == 0 ? "Favorites" : lib_str(lib_playlist(i - 1)->name);
+        int count = i == 0 ? lib_starred_count() : i == 1 ? lib_otg_count() : (int)lib_playlist(i - 2)->n_songs;
+        *art = i == 0 ? badge_art(B_FAVORITES, 32) : i == 1 ? badge_art(B_ONTHEGO, 32) : playlist_art(i - 2, 32);
+        *title = i == 0 ? "Favorites" : i == 1 ? "On-The-Go" : lib_str(lib_playlist(i - 2)->name);
         snprintf(n, sizeof(n), count == 1 ? "%d song" : "%d songs", count);
         *sub = n;
     } else if (v->kind == V_ARTISTS) {
@@ -480,6 +588,8 @@ static int coll_song(const struct view *v, int i)
 {
     if (v->kind == V_ALBUM)
         return lib_album(v->arg)->first_song + i;
+    if (v->arg == PL_ONTHEGO)
+        return lib_otg_song(i);
     return v->arg >= 0 ? lib_playlist_song(lib_playlist(v->arg), i) : v->items[i];
 }
 
@@ -509,11 +619,14 @@ static int draw_coll(struct canvas *c, struct view *v, int xo, long now, bool *r
         art = lib_art76(v->arg);
     } else {
         int first[4];
-        snprintf(meta, sizeof(meta), n == 1 ? "%d song · %ld min" : "%d songs · %ld min", n, (total + 30) / 60);
-        title = v->arg >= 0 ? lib_str(lib_playlist(v->arg)->name) : "Favorites";
+        if (n == 0)
+            strlcpy(meta, "No songs", sizeof(meta));
+        else
+            snprintf(meta, sizeof(meta), n == 1 ? "%d song · %ld min" : "%d songs · %ld min", n, (total + 30) / 60);
+        title = v->arg >= 0 ? lib_str(lib_playlist(v->arg)->name) : v->arg == PL_ONTHEGO ? "On-The-Go" : "Favorites";
         tint = v->arg < 0 ? px_mix(C_ACCENT, C_BLACK, 90)
              : playlist_albums(v->arg, first) ? tint_of(first[0]) : RGB(0x363A41);
-        art = v->arg >= 0 ? playlist_art(v->arg, 76) : favorites_art(76);
+        art = v->arg >= 0 ? playlist_art(v->arg, 76) : badge_art(v->arg == PL_ONTHEGO ? B_ONTHEGO : B_FAVORITES, 76);
     }
 
     gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
@@ -531,7 +644,8 @@ static int draw_coll(struct canvas *c, struct view *v, int xo, long now, bool *r
 
     if (n == 0)
         font_draw_centered(c, &font_sub, xo + SCREEN_W / 2, TRACKS_TOP + 22 - scroll,
-                           "Star songs in Now Playing to add them here.", C_GREY, 300);
+                           v->arg == PL_ONTHEGO ? "Hold the center button on a song to add it here."
+                           : "Hold the center button on a song to favorite it.", C_GREY, 300);
     if (v->sel >= 2)
         gfx_round_rect(c, xo + 5, py, SCREEN_W - 10, rh - 2, album ? 7 : 8, C_ACCENT, 255);
     for (i = 0; i < n; i++) {
@@ -691,6 +805,99 @@ static void draw_now(struct canvas *c, int xo)
     }
 }
 
+static const char *setting_value(int i, char *buf, int size)
+{
+    int j, secs = global_settings.backlight_timeout;
+    switch (i) {
+    case S_ACCENT:
+        return accents[accent_idx].name;
+    case S_REPEAT:
+        return player_repeat() == 2 ? "One" : player_repeat() ? "All" : "Off";
+    case S_BACKLIGHT:
+        if (secs == 0)
+            return "Always on";
+        if (secs % 60 == 0)
+            snprintf(buf, size, secs == 60 ? "%d minute" : "%d minutes", secs / 60);
+        else
+            snprintf(buf, size, "%d seconds", secs);
+        return buf;
+    case S_LIBRARY:
+        j = lib_song_count();
+        snprintf(buf, size, j == 1 ? "%d song" : "%d songs", j);
+        return buf;
+    default:
+        return "Sleeve 1.0";
+    }
+}
+
+static void draw_settings(struct canvas *c, struct view *v, int xo, long now, bool *running)
+{
+    static const char *const titles[] = { "Accent Color", "Repeat", "Backlight", "Library", "About" };
+    int i, py = anim_value(&v->pill, now, running) / 16;
+    char buf[24];
+    gfx_fill(c, xo, 0, SCREEN_W, SCREEN_H, C_BG);
+    gfx_round_rect(c, xo + 5, py, SCREEN_W - 10, SET_ROW_H - 2, 8, C_ACCENT, 255);
+    for (i = 0; i < S_COUNT; i++) {
+        int y = LIST_TOP + i * SET_ROW_H, vx;
+        bool on = i == v->sel;
+        const char *val = setting_value(i, buf, sizeof(buf));
+        font_draw(c, &font_row, xo + 14, y + 19, titles[i], C_WHITE, 160);
+        vx = xo + SCREEN_W - 14 - font_width(&font_sub, val);
+        font_draw(c, &font_sub, vx, y + 19, val, on ? C_ONSUB : C_GREY, 0);
+        if (i == S_ACCENT) {
+            gfx_round_rect(c, vx - 19, y + 8, 12, 12, 6, C_WHITE, on ? 255 : 0);
+            gfx_round_rect(c, vx - 18, y + 9, 10, 10, 5, C_ACCENT, 255);
+        }
+    }
+}
+
+static void change_setting(int i)
+{
+    int j, secs = global_settings.backlight_timeout;
+    if (i == S_ACCENT) {
+        set_accent(accent_idx + 1);
+        save_settings();
+    } else if (i == S_REPEAT)
+        player_cycle_repeat();
+    else if (i == S_BACKLIGHT) {
+        for (j = 0; j < 4 && backlight_secs[j] != secs; j++)
+            ;
+        secs = backlight_secs[(j + 1) % 4];
+        global_settings.backlight_timeout = secs;
+        backlight_set_timeout(secs);
+        settings_save();
+    }
+}
+
+static void draw_sheet(struct canvas *c, long now, bool *running)
+{
+    int t = anim_value(&sheet.slide, now, running), i, ph, y;
+    if (t <= 0)
+        return;
+    ph = 34 + sheet.n * SHEET_ROW_H + 8;
+    gfx_fill_alpha(c, 0, 0, SCREEN_W, SCREEN_H, C_BLACK, 130 * t / 1024);
+    y = SCREEN_H - ph * t / 1024;
+    gfx_round_rect(c, 6, y, SCREEN_W - 12, ph + 16, 14, C_SHEET, 255);
+    font_draw(c, &font_sub, 20, y + 20, sheet.title, C_GREY, SCREEN_W - 40);
+    gfx_round_rect(c, 12, y + anim_value(&sheet.pill, now, running) / 16, SCREEN_W - 24, SHEET_ROW_H - 2, 8, C_ACCENT, 255);
+    for (i = 0; i < sheet.n; i++) {
+        int a = sheet.acts[i];
+        px col = (a == A_CLEAR || a == A_CLEAR_ASK) && i != sheet.sel ? C_DANGER : C_WHITE;
+        font_draw(c, &font_row, 24, y + 30 + i * SHEET_ROW_H + 18, action_labels[a], col, SCREEN_W - 48);
+    }
+}
+
+static void draw_toast(struct canvas *c, long now, bool *running)
+{
+    int w;
+    if (!TIME_BEFORE(now, toast_until))
+        return;
+    *running = true;
+    w = font_width(&font_title, toast) + 28;
+    gfx_round_rect(c, (SCREEN_W - w) / 2, 194, w, 28, 14, RGB(0x2A2C31), 245);
+    font_draw_centered(c, &font_title, SCREEN_W / 2, 212, toast, C_WHITE, 0);
+}
+
 static void draw_bar(struct canvas *c, const char *title, bool solid)
 {
     int level = battery_level();
@@ -738,6 +945,8 @@ static bool render(long now)
                 album_scroll = sc;
         } else if (v->kind == V_NOW)
             draw_now(&frame, xo);
+        else if (v->kind == V_SETTINGS)
+            draw_settings(&frame, v, xo, now, &running);
         else
             draw_list(&frame, v, xo, now, &running);
     }
@@ -745,6 +954,8 @@ static bool render(long now)
 
     if (top->kind == V_PLAYLISTS)
         title = "Playlists";
+    else if (top->kind == V_SETTINGS)
+        title = "Settings";
     else if (top->kind == V_ALBUMS)
         title = top->arg >= 0 ? lib_artist(top->arg) : "Albums";
     else if (top->kind == V_ARTISTS)
@@ -759,9 +970,12 @@ static bool render(long now)
         title = solid ? lib_str(lib_album(top->arg)->title) : "";
     } else if (top->kind == V_PLAYLIST) {
         solid = album_scroll > 84;
-        title = !solid ? "" : top->arg >= 0 ? lib_str(lib_playlist(top->arg)->name) : "Favorites";
+        title = !solid ? "" : top->arg >= 0 ? lib_str(lib_playlist(top->arg)->name)
+              : top->arg == PL_ONTHEGO ? "On-The-Go" : "Favorites";
     }
     draw_bar(&frame, title, solid);
+    draw_sheet(&frame, now, &running);
+    draw_toast(&frame, now, &running);
     if (!running)
         visible = depth;
     return running;
@@ -775,12 +989,14 @@ static int row_y(const struct view *v, int i)
         return i < 2 ? PILLS_Y : TRACKS_TOP + (i - 2) * TRACK_ROW_H;
     if (v->kind == V_PLAYLIST)
         return i < 2 ? PILLS_Y : TRACKS_TOP + (i - 2) * LIST_ROW_H;
+    if (v->kind == V_SETTINGS)
+        return LIST_TOP + i * SET_ROW_H;
     return LIST_TOP + i * LIST_ROW_H;
 }
 
 static int row_h(const struct view *v)
 {
-    return v->kind == V_MENU ? MENU_ROW_H : v->kind == V_ALBUM ? TRACK_ROW_H : LIST_ROW_H;
+    return v->kind == V_MENU ? MENU_ROW_H : v->kind == V_ALBUM ? TRACK_ROW_H : v->kind == V_SETTINGS ? SET_ROW_H : LIST_ROW_H;
 }
 
 static void song_letter(int k)
@@ -880,7 +1096,11 @@ static struct view *push(int kind, int arg, long now)
     else if (kind == V_ALBUM)
         v->count = 2 + lib_album(arg)->n_songs;
     else if (kind == V_PLAYLISTS)
-        v->count = 1 + lib_playlist_count();
+        v->count = 2 + lib_playlist_count();
+    else if (kind == V_SETTINGS)
+        v->count = S_COUNT;
+    else if (kind == V_PLAYLIST && arg == PL_ONTHEGO)
+        v->count = 2 + lib_otg_count();
     else if (kind == V_PLAYLIST && arg >= 0)
         v->count = 2 + ((int)lib_playlist(arg)->n_songs > MAX_SONGS ? MAX_SONGS : (int)lib_playlist(arg)->n_songs);
     else if (kind == V_PLAYLIST)
@@ -892,6 +1112,19 @@ static struct view *push(int kind, int arg, long now)
     return v;
 }
 
+static void refresh_coll(struct view *v)
+{
+    if (v->kind != V_PLAYLIST || v->arg >= 0)
+        return;
+    v->count = 2 + (v->arg == PL_ONTHEGO ? lib_otg_count() : favorite_songs(v->items, MAX_ITEMS));
+    if (v->sel >= v->count) {
+        v->sel = v->count - 1;
+        v->scroll = 0;
+        anim_set(&v->scroller, 0);
+        anim_set(&v->pill, (row_y(v, v->sel < 2 ? 2 : v->sel) + 1) * 16);
+    }
+}
+
 static void pop(long now)
 {
     struct view *v;
@@ -899,15 +1132,7 @@ static void pop(long now)
         return;
     depth--;
     v = &stack[depth - 1];
-    if (v->kind == V_PLAYLIST && v->arg < 0) {
-        v->count = 2 + favorite_songs(v->items, MAX_ITEMS);
-        if (v->sel >= v->count) {
-            v->sel = v->count - 1;
-            v->scroll = 0;
-            anim_set(&v->scroller, 0);
-            anim_set(&v->pill, (row_y(v, v->sel < 2 ? 2 : v->sel) + 1) * 16);
-        }
-    }
+    refresh_coll(v);
     anim_to(&strip, (depth - 1) * SCREEN_W * 16, SLIDE_TICKS, now);
 }
 
@@ -937,10 +1162,14 @@ static void select_item(long now)
             for (i = 0; i < n; i++)
                 song_tmp[i] = i;
             play_and_show(n, (int)(current_tick % n), true, now);
-        } else if (v->sel == M_NOW)
+        } else if (v->sel == M_SETTINGS)
+            push(V_SETTINGS, 0, now);
+        else if (v->sel == M_NOW)
             push(V_NOW, 0, now);
     } else if (v->kind == V_PLAYLISTS) {
-        push(V_PLAYLIST, v->sel - 1, now);
+        push(V_PLAYLIST, v->sel == 0 ? PL_FAVORITES : v->sel == 1 ? PL_ONTHEGO : v->sel - 2, now);
+    } else if (v->kind == V_SETTINGS) {
+        change_setting(v->sel);
     } else if (v->kind == V_ALBUMS && v->count) {
         push(V_ALBUM, v->items[v->sel], now);
     } else if (v->kind == V_ARTISTS && v->count) {
@@ -976,28 +1205,229 @@ static void select_item(long now)
     }
 }
 
+static int target_songs(int target, int id, int *out, int max)
+{
+    int i, j, n = 0;
+    if (target == T_SONG) {
+        out[0] = id;
+        return 1;
+    }
+    if (target == T_ALBUM || target == T_ARTIST) {
+        for (j = 0; j < lib_album_count(); j++) {
+            const struct lib_album *a = lib_album(j);
+            if (target == T_ALBUM ? j != id : a->artist_idx != id)
+                continue;
+            for (i = 0; i < a->n_songs && n < max; i++)
+                out[n++] = a->first_song + i;
+        }
+    } else if (id == PL_FAVORITES)
+        n = favorite_songs(out, max);
+    else if (id == PL_ONTHEGO) {
+        for (i = 0; i < lib_otg_count() && n < max; i++)
+            out[n++] = lib_otg_song(i);
+    } else {
+        const struct lib_playlist *p = lib_playlist(id);
+        for (i = 0; i < (int)p->n_songs && n < max; i++)
+            out[n++] = lib_playlist_song(p, i);
+    }
+    return n;
+}
+
+static void sheet_show(int n, const char *title, long now)
+{
+    strlcpy(sheet.title, title, sizeof(sheet.title));
+    sheet.n = n;
+    sheet.sel = 0;
+    sheet.open = true;
+    anim_set(&sheet.pill, 30 * 16);
+    anim_to(&sheet.slide, 1024, SHEET_TICKS, now);
+}
+
+static void sheet_open(int target, int id, int otg_index, int flags, const char *title, long now)
+{
+    int n = 0;
+    if (target_songs(target, id, song_tmp, MAX_SONGS) == 0)
+        return;
+    sheet.target = target;
+    sheet.id = id;
+    sheet.otg_index = otg_index;
+    if (flags & F_QUEUE) {
+        sheet.acts[n++] = A_PLAY_NEXT;
+        sheet.acts[n++] = A_PLAY_LAST;
+    }
+    if (otg_index >= 0)
+        sheet.acts[n++] = A_REMOVE_OTG;
+    else if (target == T_PLAYLIST && id == PL_ONTHEGO)
+        sheet.acts[n++] = A_CLEAR_ASK;
+    else
+        sheet.acts[n++] = A_ADD_OTG;
+    if (target == T_SONG)
+        sheet.acts[n++] = lib_starred(id) ? A_FAV_REMOVE : A_FAV_ADD;
+    if (flags & F_ALBUM)
+        sheet.acts[n++] = A_GO_ALBUM;
+    if (flags & F_ARTIST)
+        sheet.acts[n++] = A_GO_ARTIST;
+    np_opts = false;
+    sheet_show(n, title, now);
+}
+
+static void sheet_close(long now)
+{
+    sheet.open = false;
+    anim_to(&sheet.slide, 0, SHEET_TICKS - 6, now);
+}
+
+static void sheet_step(int d, long now)
+{
+    int sel = sheet.sel + d;
+    if (sel < 0 || sel >= sheet.n)
+        return;
+    sheet.sel = sel;
+    anim_to(&sheet.pill, (30 + sel * SHEET_ROW_H) * 16, PILL_TICKS, now);
+}
+
+static void refresh_all(void)
+{
+    int i;
+    for (i = 0; i < depth; i++)
+        refresh_coll(&stack[i]);
+}
+
+static void sheet_act(long now)
+{
+    int a = sheet.acts[sheet.sel], n, artist;
+    bool was_playing = player_active();
+    if (a == A_CLEAR_ASK) {
+        sheet.acts[0] = A_CLEAR;
+        sheet.acts[1] = A_CANCEL;
+        sheet_show(2, "Clear On-The-Go?", now);
+        return;
+    }
+    sheet_close(now);
+    n = target_songs(sheet.target, sheet.id, song_tmp, MAX_SONGS);
+    artist = sheet.target == T_SONG ? lib_album(lib_song(sheet.id)->album)->artist_idx
+           : sheet.target == T_ALBUM ? lib_album(sheet.id)->artist_idx : -1;
+    switch (a) {
+    case A_PLAY_NEXT:
+    case A_PLAY_LAST:
+        player_add(song_tmp, n, a == A_PLAY_NEXT);
+        show_toast(!was_playing ? "Playing" : a == A_PLAY_NEXT ? "Playing next" : "Playing last");
+        break;
+    case A_ADD_OTG:
+        show_toast(lib_otg_add(song_tmp, n) ? "Added to On-The-Go" : "On-The-Go is full");
+        break;
+    case A_REMOVE_OTG:
+        lib_otg_remove(sheet.otg_index);
+        show_toast("Removed from On-The-Go");
+        break;
+    case A_FAV_ADD:
+    case A_FAV_REMOVE:
+        lib_set_starred(sheet.id, a == A_FAV_ADD);
+        show_toast(a == A_FAV_ADD ? "Added to Favorites" : "Removed from Favorites");
+        break;
+    case A_GO_ALBUM:
+        push(V_ALBUM, lib_song(sheet.id)->album, now);
+        break;
+    case A_GO_ARTIST:
+        if (artist >= 0)
+            push(V_ALBUMS, artist, now);
+        break;
+    case A_CLEAR:
+        lib_otg_clear();
+        show_toast("On-The-Go cleared");
+        break;
+    }
+    refresh_all();
+}
+
+static void hold_item(long now)
+{
+    struct view *v = &stack[depth - 1];
+    int s, k;
+    switch (v->kind) {
+    case V_SONGS:
+        if (v->count) {
+            s = lib_song_by_title(v->sel);
+            sheet_open(T_SONG, s, -1, F_QUEUE | F_ALBUM | F_ARTIST, lib_str(lib_song(s)->title), now);
+        }
+        break;
+    case V_ALBUM:
+    case V_PLAYLIST:
+        if (v->sel >= 2) {
+            s = coll_song(v, v->sel - 2);
+            sheet_open(T_SONG, s, v->arg == PL_ONTHEGO && v->kind == V_PLAYLIST ? v->sel - 2 : -1,
+                       F_QUEUE | (v->kind == V_PLAYLIST ? F_ALBUM : 0), lib_str(lib_song(s)->title), now);
+        } else if (v->kind == V_ALBUM)
+            sheet_open(T_ALBUM, v->arg, -1, F_QUEUE, lib_str(lib_album(v->arg)->title), now);
+        else
+            sheet_open(T_PLAYLIST, v->arg, -1, F_QUEUE, v->arg >= 0 ? lib_str(lib_playlist(v->arg)->name)
+                       : v->arg == PL_ONTHEGO ? "On-The-Go" : "Favorites", now);
+        break;
+    case V_ALBUMS:
+        if (v->count)
+            sheet_open(T_ALBUM, v->items[v->sel], -1, F_QUEUE | (v->arg < 0 ? F_ARTIST : 0),
+                       lib_str(lib_album(v->items[v->sel])->title), now);
+        break;
+    case V_ARTISTS:
+        if (v->count)
+            sheet_open(T_ARTIST, v->sel, -1, F_QUEUE, lib_artist(v->sel), now);
+        break;
+    case V_PLAYLISTS:
+        k = v->sel == 0 ? PL_FAVORITES : v->sel == 1 ? PL_ONTHEGO : v->sel - 2;
+        sheet_open(T_PLAYLIST, k, -1, F_QUEUE, k >= 0 ? lib_str(lib_playlist(k)->name)
+                   : k == PL_ONTHEGO ? "On-The-Go" : "Favorites", now);
+        break;
+    case V_NOW:
+        if ((s = player_song()) >= 0)
+            sheet_open(T_SONG, s, -1, F_ALBUM | F_ARTIST, lib_str(lib_song(s)->title), now);
+        break;
+    }
+}
+
 static void handle(long btn, long now)
 {
     if (btn & SYS_EVENT) {
         default_event_handler(btn);
         return;
     }
-    if (btn & BUTTON_REL)
-        return;
-    if (btn & BUTTON_SCROLL_FWD) {
-        step(1, now);
+    if (btn & BUTTON_SELECT) {
+        if (btn & BUTTON_REL) {
+            if (sel_down && !sel_held) {
+                if (sheet.open)
+                    sheet_act(now);
+                else
+                    select_item(now);
+            }
+            sel_down = false;
+        } else if (btn & BUTTON_REPEAT) {
+            if (sel_down && !sel_held && now - sel_t0 >= HOLD_TICKS) {
+                sel_held = true;
+                if (!sheet.open)
+                    hold_item(now);
+            }
+        } else {
+            sel_down = true;
+            sel_held = false;
+            sel_t0 = now;
+        }
         return;
     }
-    if (btn & BUTTON_SCROLL_BACK) {
-        step(-1, now);
+    if (btn & BUTTON_REL)
+        return;
+    if (btn & (BUTTON_SCROLL_FWD | BUTTON_SCROLL_BACK)) {
+        int d = btn & BUTTON_SCROLL_FWD ? 1 : -1;
+        if (sheet.open)
+            sheet_step(d, now);
+        else
+            step(d, now);
         return;
     }
     if (btn & BUTTON_REPEAT)
         return;
-    if (btn & BUTTON_SELECT)
-        select_item(now);
-    else if (btn & BUTTON_MENU) {
-        if (np_opts)
+    if (btn & BUTTON_MENU) {
+        if (sheet.open)
+            sheet_close(now);
+        else if (np_opts)
             np_opts = false;
         else
             pop(now);
@@ -1015,9 +1445,11 @@ static void handle(long btn, long now)
 #include "file.h"
 #include "dir.h"
 
-/* SLEEVE_SCRIPT drives the simulator: u d (wheel), s m p l r (buttons), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
+/* SLEEVE_SCRIPT drives the simulator: u d (wheel), s (click), h (hold center), m p l r (buttons), w<ticks>, shot:<name> to simdisk/sleeve-shots, q (quit). */
 static const char *script;
 static long script_wait_until;
+static long script_pending[2];
+static int script_n_pending;
 
 static void save_shot(const char *name)
 {
@@ -1055,6 +1487,12 @@ static long script_next(void)
     int n = 0;
     if (!script || TIME_BEFORE(current_tick, script_wait_until))
         return BUTTON_NONE;
+    if (script_n_pending) {
+        long b = script_pending[0];
+        script_pending[0] = script_pending[1];
+        script_n_pending--;
+        return b;
+    }
     while (*script == ' ')
         script++;
     if (!*script) {
@@ -1066,7 +1504,15 @@ static long script_next(void)
     tok[n] = 0;
     if (!strcmp(tok, "u")) return BUTTON_SCROLL_BACK;
     if (!strcmp(tok, "d")) return BUTTON_SCROLL_FWD;
-    if (!strcmp(tok, "s")) return BUTTON_SELECT;
+    if (!strcmp(tok, "s") || !strcmp(tok, "h")) {
+        bool hold = tok[0] == 'h';
+        script_pending[0] = hold ? BUTTON_SELECT | BUTTON_REPEAT : BUTTON_SELECT | BUTTON_REL;
+        script_pending[1] = BUTTON_SELECT | BUTTON_REL;
+        script_n_pending = hold ? 2 : 1;
+        if (hold)
+            script_wait_until = current_tick + HOLD_TICKS + 2;
+        return BUTTON_SELECT;
+    }
     if (!strcmp(tok, "m")) return BUTTON_MENU;
     if (!strcmp(tok, "p")) return BUTTON_PLAY;
     if (!strcmp(tok, "l")) return BUTTON_LEFT;
@@ -1085,6 +1531,7 @@ void sleeve_main(void)
     struct view *root = &stack[0];
     canvas_init(&frame, frame_buf, SCREEN_W, SCREEN_H);
     lib_load();
+    load_settings();
     memset(root, 0, sizeof(*root));
     root->kind = V_MENU;
     root->count = menu_count();

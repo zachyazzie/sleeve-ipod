@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Copies albums and playlists from a Subsonic/Navidrome server to an iPod (or the simulator's disk) and writes Sleeve's library and art packs."""
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ class Subsonic:
         token = hashlib.md5((self.password + salt).encode()).hexdigest()
         q = {"u": self.user, "t": token, "s": salt, "v": "1.16.1", "c": "sleeve-ipod", "f": "json"}
         q.update({k: v for k, v in params.items() if v is not None})
-        return f"{self.server}/rest/{method}?{urllib.parse.urlencode(q)}"
+        return f"{self.server}/rest/{method}?{urllib.parse.urlencode(q, doseq=True)}"
 
     def call(self, method, **params):
         with urllib.request.urlopen(self.url(method, **params), timeout=30) as r:
@@ -159,6 +160,7 @@ def main():
     starred = {s["id"] for s in api.call("getStarred2").get("starred2", {}).get("song", [])}
     manifest_path = os.path.join(root, "manifest.json")
     manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else {"albums": {}}
+    send_onthego(api, os.path.join(root, "onthego.txt"), manifest)
 
     for title in args.album:
         found = find_album(api, title)
@@ -246,6 +248,27 @@ def send_favorites(api, log_path):
     os.remove(log_path)
     if final:
         print(f"favorites: sent {len(final)} change(s) to the server")
+
+
+def send_onthego(api, path, manifest, today=None):
+    """Saves the iPod's On-The-Go list as a dated playlist on the server, which then syncs back like any other."""
+    if not os.path.exists(path):
+        return
+    ids = [line.strip() for line in open(path, encoding="utf-8") if line.strip()]
+    if ids:
+        existing = {p["name"]: p["id"] for p in api.call("getPlaylists").get("playlists", {}).get("playlist", [])}
+        base = f"On-The-Go {(today or datetime.date.today()).isoformat()}"
+        name, n = base, 2
+        while name in existing:
+            name, n = f"{base} ({n})", n + 1
+        created = api.call("createPlaylist", name=name, songId=ids[:100]).get("playlist")
+        pl_id = created["id"] if created else {p["name"]: p["id"] for p in
+                                                api.call("getPlaylists").get("playlists", {}).get("playlist", [])}[name]
+        for i in range(100, len(ids), 100):
+            api.call("updatePlaylist", playlistId=pl_id, songIdToAdd=ids[i:i + 100])
+        manifest.setdefault("playlists", {})[pl_id] = {"name": name, "songs": ids}
+        print(f"on-the-go: saved {len(ids)} song(s) as {name}")
+    os.remove(path)
 
 
 def write_packs(root, manifest):

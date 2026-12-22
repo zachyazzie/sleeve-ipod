@@ -18,6 +18,7 @@
 #include <string.h>
 #include "file.h"
 #include "misc.h"
+#include "string-extra.h"
 #include "sleeve/library.h"
 
 #define LIB_MAX_BYTES (2 * 1024 * 1024)
@@ -64,6 +65,11 @@ static bool read_at(int fd, long off, void *dst, long len)
 }
 
 #define FAVORITES_LOG SLEEVE_DIR "/favorites.log"
+#define ONTHEGO_FILE SLEEVE_DIR "/onthego.txt"
+#define MAX_OTG 1000
+
+static int otg[MAX_OTG];
+static int otg_n;
 
 static int song_id(int song, char *buf, int size)
 {
@@ -105,6 +111,75 @@ static void replay_favorites(void)
             apply_favorite(line + 1, line[0] == '+');
     }
     close(fd);
+}
+
+static void load_onthego(void)
+{
+    static char ids[MAX_OTG][24];
+    char line[80], id[64];
+    int fd = open(ONTHEGO_FILE, O_RDONLY), lines = 0, i, j;
+    otg_n = 0;
+    if (fd < 0)
+        return;
+    while (read_line(fd, line, sizeof(line)) > 0 && lines < MAX_OTG) {
+        strlcpy(ids[lines], line, sizeof(ids[0]));
+        otg[lines++] = -1;
+    }
+    close(fd);
+    for (i = 0; i < (int)hdr->n_songs; i++) {
+        song_id(i, id, sizeof(id));
+        for (j = 0; j < lines; j++)
+            if (otg[j] < 0 && !strcmp(ids[j], id))
+                otg[j] = i;
+    }
+    for (j = 0; j < lines; j++)
+        if (otg[j] >= 0)
+            otg[otg_n++] = otg[j];
+}
+
+static void save_onthego(void)
+{
+    char id[64];
+    int fd, i;
+    if (otg_n == 0) {
+        remove(ONTHEGO_FILE);
+        return;
+    }
+    fd = open(ONTHEGO_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return;
+    for (i = 0; i < otg_n; i++) {
+        song_id(otg[i], id, sizeof(id));
+        fdprintf(fd, "%s\n", id);
+    }
+    close(fd);
+}
+
+int lib_otg_count(void) { return otg_n; }
+int lib_otg_song(int i) { return otg[i]; }
+
+int lib_otg_add(const int *songs, int n)
+{
+    int i, added = 0;
+    for (i = 0; i < n && otg_n < MAX_OTG; i++, added++)
+        otg[otg_n++] = songs[i];
+    save_onthego();
+    return added;
+}
+
+void lib_otg_remove(int i)
+{
+    if (i < 0 || i >= otg_n)
+        return;
+    memmove(&otg[i], &otg[i + 1], (otg_n - i - 1) * sizeof(int));
+    otg_n--;
+    save_onthego();
+}
+
+void lib_otg_clear(void)
+{
+    otg_n = 0;
+    save_onthego();
 }
 
 bool lib_starred(int song)
@@ -183,6 +258,7 @@ bool lib_load(void)
     for (i = 0; i < ART_CACHE; i++)
         cache[i].album = -1;
     replay_favorites();
+    load_onthego();
     return true;
 }
 
