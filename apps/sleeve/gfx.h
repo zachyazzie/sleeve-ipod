@@ -66,4 +66,9 @@ void gfx_blit(struct canvas *c, int x, int y, const px *src, int sw, int sh);
 void gfx_blit_rounded(struct canvas *c, int x, int y, const px *src, int sw, int sh, int r);
 void gfx_chevron(struct canvas *c, int x, int y, px color);
 
+/* Icon paths are polylines in tenths of a 24x20 design box; ICON_BREAK starts a new line, ICON_END stops. */
+#define ICON_BREAK (-1)
+#define ICON_END (-2)
+void gfx_icon(struct canvas *c, int x, int y, int w, const short *path, int stroke10, px color);
+
 #endif

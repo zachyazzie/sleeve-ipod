@@ -272,3 +272,75 @@ void gfx_chevron(struct canvas *c, int x, int y, px color)
     }
     gfx_alpha_mask(c, x, y, chevron_mask, 7, 11, 7, color, 255);
 }
+
+#define ICON_SLOTS 8
+#define ICON_MAX_W 32
+#define ICON_MAX_H 27
+
+struct icon_slot {
+    const short *path;
+    int w, stroke;
+    unsigned long used;
+    unsigned char mask[ICON_MAX_W * ICON_MAX_H];
+};
+static struct icon_slot icons[ICON_SLOTS];
+static unsigned long icon_clock;
+
+static const unsigned char *icon_mask(const short *path, int w, int h, int stroke10)
+{
+    struct icon_slot *slot = &icons[0];
+    int i, j, sx, sy, k;
+    long half = (long)stroke10 * 16 * w / 240 / 2;
+    for (i = 0; i < ICON_SLOTS; i++) {
+        if (icons[i].path == path && icons[i].w == w && icons[i].stroke == stroke10) {
+            icons[i].used = ++icon_clock;
+            return icons[i].mask;
+        }
+        if (icons[i].used < slot->used)
+            slot = &icons[i];
+    }
+    for (j = 0; j < h; j++) {
+        for (i = 0; i < w; i++) {
+            int hits = 0;
+            for (sy = 0; sy < 4; sy++) {
+                for (sx = 0; sx < 4; sx++) {
+                    int qx = i * 16 + sx * 4 + 2, qy = j * 16 + sy * 4 + 2;
+                    bool in = false, have = false;
+                    int px0 = 0, py0 = 0;
+                    for (k = 0; path[k] != ICON_END && !in;) {
+                        int ax, ay;
+                        if (path[k] == ICON_BREAK) {
+                            have = false;
+                            k++;
+                            continue;
+                        }
+                        ax = path[k] * 16 * w / 240;
+                        ay = path[k + 1] * 16 * w / 240;
+                        k += 2;
+                        if (have)
+                            in = seg_cov(qx, qy, px0, py0, ax, ay, (int)half);
+                        px0 = ax;
+                        py0 = ay;
+                        have = true;
+                    }
+                    if (in)
+                        hits++;
+                }
+            }
+            slot->mask[j * w + i] = hits >= 16 ? 255 : hits * 16;
+        }
+    }
+    slot->path = path;
+    slot->w = w;
+    slot->stroke = stroke10;
+    slot->used = ++icon_clock;
+    return slot->mask;
+}
+
+void gfx_icon(struct canvas *c, int x, int y, int w, const short *path, int stroke10, px color)
+{
+    int h = w * 20 / 24;
+    if (w > ICON_MAX_W)
+        return;
+    gfx_alpha_mask(c, x, y, icon_mask(path, w, h, stroke10), w, h, w, color, 255);
+}
