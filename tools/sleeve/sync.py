@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copies albums from a Subsonic/Navidrome server to an iPod (or the simulator's disk) and writes Sleeve's library and art packs."""
+"""Copies albums and playlists from a Subsonic/Navidrome server to an iPod (or the simulator's disk) and writes Sleeve's library and art packs."""
 import argparse
 import hashlib
 import json
@@ -15,6 +15,7 @@ import urllib.request
 LIB_MAGIC = b"SLVL"
 ART_MAGIC = b"SLVA"
 VERSION = 2
+LIB_VERSION = 3
 ART_SIZES = [(32, 32), (76, 76), (116, 116), (40, 30), (152, 152)]
 
 
@@ -133,6 +134,8 @@ def main():
     ap.add_argument("--dest", required=True, help="root of the iPod disk or the simulator's simdisk")
     ap.add_argument("--env-stdin", action="store_true", help="read NAVIDROME_USER and NAVIDROME_PASSWORD from stdin")
     ap.add_argument("--album", action="append", default=[], help="album title to copy (repeatable)")
+    ap.add_argument("--playlist", action="append", default=[], help="playlist name to copy with its songs (repeatable)")
+    ap.add_argument("--all-playlists", action="store_true", help="copy every playlist on the server")
     args = ap.parse_args()
 
     env = {}
@@ -163,32 +166,71 @@ def main():
             print(f"not on the server: {title}")
             continue
         album = api.call("getAlbum", id=found["id"])["album"]
-        songs = sorted(album.get("song", []), key=lambda s: (s.get("discNumber", 1), s.get("track", 0)))
-        entry = {"id": album["id"], "title": album["name"], "artist": album.get("artist", ""),
-                 "year": album.get("year", 0), "cover": None, "songs": []}
-        if album.get("coverArt"):
-            cover = os.path.join(covers, album["id"] + ".jpg")
-            if not os.path.exists(cover):
-                api.fetch("getCoverArt", cover, id=album["coverArt"], size=600)
-            entry["cover"] = cover
-        for s in songs:
-            suffix = s.get("suffix", "mp3")
-            rel = f"Sleeve/Music/{s['id'][:2]}/{s['id']}.{suffix}"
-            path = os.path.join(args.dest, rel)
-            if not os.path.exists(path):
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                api.fetch("download", path, id=s["id"])
-            entry["songs"].append({"id": s["id"], "title": s.get("title", ""), "artist": s.get("artist", entry["artist"]),
-                                   "track": s.get("track", 0), "disc": s.get("discNumber", 1),
-                                   "duration": s.get("duration", 0), "path": "/" + rel})
-        manifest["albums"][album["id"]] = entry
+        entry = album_entry(api, manifest, album["id"], covers, album)
+        add_songs(api, entry, album.get("song", []), args.dest)
         print(f"copied {entry['artist']} — {entry['title']} ({len(entry['songs'])} songs)")
+
+    playlists = manifest.setdefault("playlists", {})
+    if args.playlist or args.all_playlists:
+        wanted = {n.casefold() for n in args.playlist}
+        on_server = api.call("getPlaylists").get("playlists", {}).get("playlist", [])
+        for pl in on_server:
+            if args.all_playlists or pl["name"].casefold() in wanted:
+                playlists.setdefault(pl["id"], {"name": pl["name"], "songs": []})
+                wanted.discard(pl["name"].casefold())
+        for name in sorted(wanted):
+            print(f"no playlist named {name}")
+    for pl_id in list(playlists):
+        try:
+            pl = api.call("getPlaylist", id=pl_id)["playlist"]
+        except RuntimeError:
+            print(f"playlist gone from the server: {playlists.pop(pl_id)['name']}")
+            continue
+        entries = [s for s in pl.get("entry", []) if s.get("albumId")]
+        for album_id in dict.fromkeys(s["albumId"] for s in entries):
+            entry = album_entry(api, manifest, album_id, covers)
+            add_songs(api, entry, [s for s in entries if s["albumId"] == album_id], args.dest)
+        playlists[pl_id] = {"name": pl["name"], "songs": [s["id"] for s in entries]}
+        print(f"playlist {pl['name']} ({len(entries)} songs)")
 
     for entry in manifest["albums"].values():
         for song in entry["songs"]:
             song["starred"] = song["id"] in starred
     json.dump(manifest, open(manifest_path, "w"), indent=1, ensure_ascii=False)
     write_packs(root, manifest)
+
+
+def album_entry(api, manifest, album_id, covers, album=None):
+    if album_id in manifest["albums"]:
+        return manifest["albums"][album_id]
+    album = album or api.call("getAlbum", id=album_id)["album"]
+    entry = {"id": album["id"], "title": album["name"], "artist": album.get("artist", ""),
+             "year": album.get("year", 0), "cover": None, "songs": []}
+    if album.get("coverArt"):
+        cover = os.path.join(covers, album["id"] + ".jpg")
+        if not os.path.exists(cover):
+            api.fetch("getCoverArt", cover, id=album["coverArt"], size=600)
+        entry["cover"] = cover
+    manifest["albums"][album_id] = entry
+    return entry
+
+
+def add_songs(api, entry, songs, dest):
+    have = {s["id"] for s in entry["songs"]}
+    for s in songs:
+        if s["id"] in have:
+            continue
+        suffix = s.get("suffix", "mp3")
+        rel = f"Sleeve/Music/{s['id'][:2]}/{s['id']}.{suffix}"
+        path = os.path.join(dest, rel)
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            api.fetch("download", path, id=s["id"])
+        entry["songs"].append({"id": s["id"], "title": s.get("title", ""), "artist": s.get("artist", entry["artist"]),
+                               "track": s.get("track", 0), "disc": s.get("discNumber", 1),
+                               "duration": s.get("duration", 0), "path": "/" + rel})
+        have.add(s["id"])
+    entry["songs"].sort(key=lambda s: (s["disc"], s["track"]))
 
 
 def send_favorites(api, log_path):
@@ -246,17 +288,24 @@ def write_packs(root, manifest):
     album_order = sorted(range(len(albums)), key=lambda i: sort_key(albums[i]["title"]))
     song_order = sorted(range(len(songs_flat)), key=lambda i: sort_key(songs_flat[i]["title"]))
     artist_recs = [struct.pack("<I", s(name)) for name in artists]
+    flat_index = {song["id"]: i for i, song in enumerate(songs_flat)}
+    playlist_recs, playlist_songs = [], []
+    for pl in sorted(manifest.get("playlists", {}).values(), key=lambda p: sort_key(p["name"])):
+        idx = [flat_index[i] for i in pl["songs"] if i in flat_index]
+        playlist_recs.append(struct.pack("<III", s(pl["name"]), len(playlist_songs), len(idx)))
+        playlist_songs.extend(idx)
 
     header_size = 32
     body = b"".join(album_recs) + b"".join(song_recs) + b"".join(artist_recs)
     body += struct.pack(f"<{len(album_order)}I", *album_order) + struct.pack(f"<{len(song_order)}I", *song_order)
+    body += b"".join(playlist_recs) + struct.pack(f"<{len(playlist_songs)}I", *playlist_songs)
     strings_off = header_size + len(body)
-    header = LIB_MAGIC + struct.pack("<IIIIIII", VERSION, len(albums), len(songs_flat), len(artists), strings_off, len(strings), 0)
+    header = LIB_MAGIC + struct.pack("<IIIIIII", LIB_VERSION, len(albums), len(songs_flat), len(artists), strings_off, len(strings), len(playlist_recs))
     with open(os.path.join(root, "library.bin"), "wb") as f:
         f.write(header + body + bytes(strings))
     with open(os.path.join(root, "art.bin"), "wb") as f:
         f.write(art)
-    print(f"library: {len(albums)} albums, {len(songs_flat)} songs, {len(artists)} artists")
+    print(f"library: {len(albums)} albums, {len(songs_flat)} songs, {len(artists)} artists, {len(playlist_recs)} playlists")
 
 
 if __name__ == "__main__":

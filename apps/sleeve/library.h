@@ -41,6 +41,10 @@ struct lib_song {
 
 #define SONG_STARRED 1
 
+struct lib_playlist {
+    uint32_t name, first, n_songs;
+};
+
 bool lib_load(void);
 int lib_album_count(void);
 int lib_song_count(void);
@@ -51,8 +55,12 @@ const char *lib_str(uint32_t off);
 const char *lib_artist(int i);
 int lib_album_by_title(int k);
 int lib_song_by_title(int k);
+int lib_playlist_count(void);
+const struct lib_playlist *lib_playlist(int i);
+int lib_playlist_song(const struct lib_playlist *p, int i);
 
 bool lib_starred(int song);
+int lib_starred_count(void);
 void lib_set_starred(int song, bool on);
 
 const px *lib_thumb(int album);

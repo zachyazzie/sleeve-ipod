@@ -33,14 +33,15 @@
 
 struct lib_header {
     char magic[4];
-    uint32_t version, n_albums, n_songs, n_artists, strings_off, strings_len, reserved;
+    uint32_t version, n_albums, n_songs, n_artists, strings_off, strings_len, n_playlists;
 };
 
 static uint32_t lib_buf[LIB_MAX_BYTES / 4];
 static const struct lib_header *hdr;
 static const struct lib_album *albums;
 static struct lib_song *songs;
-static const uint32_t *artists, *album_order, *song_order;
+static const uint32_t *artists, *album_order, *song_order, *playlist_songs;
+static const struct lib_playlist *playlists;
 static const char *strings;
 
 static px thumbs[MAX_ALBUMS][T32];
@@ -111,6 +112,14 @@ bool lib_starred(int song)
     return (songs[song].flags & SONG_STARRED) != 0;
 }
 
+int lib_starred_count(void)
+{
+    int i, n = 0;
+    for (i = 0; hdr && i < (int)hdr->n_songs; i++)
+        n += songs[i].flags & SONG_STARRED;
+    return n;
+}
+
 void lib_set_starred(int song, bool on)
 {
     char id[64];
@@ -146,7 +155,7 @@ bool lib_load(void)
     }
     close(fd);
     hdr = (const struct lib_header *)lib_buf;
-    if (memcmp(hdr->magic, "SLVL", 4) || hdr->version != 2 || hdr->n_albums > MAX_ALBUMS) {
+    if (memcmp(hdr->magic, "SLVL", 4) || hdr->version != 3 || hdr->n_albums > MAX_ALBUMS) {
         hdr = NULL;
         return false;
     }
@@ -156,6 +165,8 @@ bool lib_load(void)
     artists = (const uint32_t *)(songs + hdr->n_songs);
     album_order = artists + hdr->n_artists;
     song_order = album_order + hdr->n_albums;
+    playlists = (const struct lib_playlist *)(song_order + hdr->n_songs);
+    playlist_songs = (const uint32_t *)(playlists + hdr->n_playlists);
     strings = base + hdr->strings_off;
 
     fd = open(SLEEVE_DIR "/art.bin", O_RDONLY);
@@ -184,6 +195,9 @@ const char *lib_str(uint32_t off) { return strings + off; }
 const char *lib_artist(int i) { return strings + artists[i]; }
 int lib_album_by_title(int k) { return album_order[k]; }
 int lib_song_by_title(int k) { return song_order[k]; }
+int lib_playlist_count(void) { return hdr ? (int)hdr->n_playlists : 0; }
+const struct lib_playlist *lib_playlist(int i) { return &playlists[i]; }
+int lib_playlist_song(const struct lib_playlist *p, int i) { return playlist_songs[p->first + i]; }
 const px *lib_thumb(int album) { return thumbs[album]; }
 const px *lib_blur(int album) { return blurs[album]; }
 
