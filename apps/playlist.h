@@ -165,6 +165,7 @@ bool playlist_entries_iterate(const char *filename,
                               bool (*action_cb)(const char *file_name));
 void playlist_skip_entry(struct playlist_info *playlist, int steps);
 int playlist_delete(struct playlist_info* playlist, int index);
+void playlist_batch(bool on);
 int playlist_move(struct playlist_info* playlist, int index, int new_index);
 int playlist_randomise(struct playlist_info* playlist, unsigned int seed,
                        bool start_current);

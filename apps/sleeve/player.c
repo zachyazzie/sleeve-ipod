@@ -98,6 +98,7 @@ void player_set_shuffle(bool on)
     if (cur < 0 || on == shuffled)
         return;
     shuffled = on;
+    playlist_batch(true);
     keep_only_current();
     if (on) {
         queue[0] = cur;
@@ -119,7 +120,7 @@ void player_set_shuffle(bool on)
             playlist_insert_track(NULL, lib_str(lib_song(queue[i])->path), PLAYLIST_INSERT_LAST, false, false);
     }
     playlist_sync(NULL);
-    audio_flush_and_reload_tracks();
+    playlist_batch(false);
 }
 
 int player_repeat(void)

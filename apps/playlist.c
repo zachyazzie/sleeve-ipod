@@ -175,6 +175,22 @@
 #define PLAYLIST_QUEUED                 0x20000000
 #define PLAYLIST_SKIPPED                0x10000000
 
+static bool batch_mode;
+
+/* Edits made in a batch reload the audio buffer once, when the batch ends. */
+static void flush_tracks(void)
+{
+    if (!batch_mode)
+        audio_flush_and_reload_tracks();
+}
+
+void playlist_batch(bool on)
+{
+    batch_mode = on;
+    if (!on && (audio_status() & AUDIO_STATUS_PLAY))
+        audio_flush_and_reload_tracks();
+}
+
 static struct playlist_info current_playlist;
 static struct playlist_info on_disk_playlist;
 
@@ -2220,7 +2236,7 @@ out:
 
     if (result != -1 && (audio_status() & AUDIO_STATUS_PLAY) &&
         playlist->started)
-        audio_flush_and_reload_tracks();
+        flush_tracks();
 
     return result;
 }
@@ -2533,7 +2549,7 @@ int playlist_insert_context_add(struct playlist_insert_context *context,
         if ((c->count) == PLAYLIST_DISPLAY_COUNT &&
             (audio_status() & AUDIO_STATUS_PLAY) &&
             c->playlist->started)
-            audio_flush_and_reload_tracks();
+            flush_tracks();
     }
 
     return 0;
@@ -2555,7 +2571,7 @@ void playlist_insert_context_release(struct playlist_insert_context *context)
     dc_thread_start(playlist, true);
 
     if ((audio_status() & AUDIO_STATUS_PLAY) && playlist->started)
-        audio_flush_and_reload_tracks();
+        flush_tracks();
 }
 
 /*
@@ -2929,7 +2945,7 @@ out:
     dc_thread_start(playlist, true);
 
     if (result != -1 && playlist->started && (audio_status() & AUDIO_STATUS_PLAY))
-        audio_flush_and_reload_tracks();
+        flush_tracks();
 
     return result;
 }
@@ -3133,7 +3149,7 @@ int playlist_randomise(struct playlist_info* playlist, unsigned int seed,
     if (result != -1 && (audio_status() & AUDIO_STATUS_PLAY) &&
         playlist->started)
     {
-        audio_flush_and_reload_tracks();
+        flush_tracks();
     }
 
     playlist_write_unlock(playlist);
@@ -3815,7 +3831,7 @@ int playlist_sort(struct playlist_info* playlist, bool start_current)
     result = sort_playlist_unlocked(playlist, start_current, true);
 
     if (result != -1 && (audio_status() & AUDIO_STATUS_PLAY) && playlist->started)
-        audio_flush_and_reload_tracks();
+        flush_tracks();
 
     playlist_write_unlock(playlist);
     dc_thread_start(playlist, true);
@@ -3855,7 +3871,7 @@ void playlist_sync(struct playlist_info* playlist)
     playlist_write_unlock(playlist);
 
     if ((audio_status() & AUDIO_STATUS_PLAY) && playlist->started)
-        audio_flush_and_reload_tracks();
+        flush_tracks();
 }
 
 /* Update resume info for current playing song.  Returns -1 on error. */
@@ -4243,6 +4259,6 @@ error:
     cpu_boost(false);
     if (reload_tracks && playlist->started &&
         (audio_status() & AUDIO_STATUS_PLAY))
-        audio_flush_and_reload_tracks();
+        flush_tracks();
     return rc;
 }
