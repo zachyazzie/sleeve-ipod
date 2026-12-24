@@ -176,6 +176,10 @@
 #define PLAYLIST_SKIPPED                0x10000000
 
 static bool batch_mode;
+static char batch_buf[512 * 1024];
+static int batch_len;
+static off_t batch_base = -1;
+static struct playlist_info current_playlist;
 
 /* Edits made in a batch reload the audio buffer once, when the batch ends. */
 static void flush_tracks(void)
@@ -184,14 +188,24 @@ static void flush_tracks(void)
         audio_flush_and_reload_tracks();
 }
 
+/* Control-file lines written in a batch are held here and written in one go when they're next read (by playback, which
+ * spins the disk anyway), on the next edit outside a batch, or at shutdown, so a click never waits for the hard drive. */
+static void batch_flush_unlocked(struct playlist_info *playlist)
+{
+    if (playlist != &current_playlist || batch_len == 0)
+        return;
+    if (playlist->control_fd >= 0 && lseek(playlist->control_fd, batch_base, SEEK_SET) == batch_base)
+        write(playlist->control_fd, batch_buf, batch_len);
+    batch_len = 0;
+    batch_base = -1;
+}
+
 void playlist_batch(bool on)
 {
     batch_mode = on;
     if (!on && (audio_status() & AUDIO_STATUS_PLAY))
         audio_flush_and_reload_tracks();
 }
-
-static struct playlist_info current_playlist;
 static struct playlist_info on_disk_playlist;
 
 /* playlist elapsed percent function from skin_tokens.c */
@@ -328,6 +342,7 @@ static void pl_close_playlist(struct playlist_info *playlist)
  */
 static void pl_close_control(struct playlist_info *playlist)
 {
+    batch_flush_unlocked(playlist);
     pl_close_fd(&playlist->control_fd);
 }
 
@@ -382,6 +397,10 @@ static int convert_m3u_name(char* buf, int buf_len, int buf_max, char* temp)
  */
 static void create_control_unlocked(struct playlist_info* playlist)
 {
+    if (playlist == &current_playlist) {
+        batch_len = 0;
+        batch_base = -1;
+    }
     if (playlist == &current_playlist && file_exists(PLAYLIST_CONTROL_FILE))
         rename(PLAYLIST_CONTROL_FILE, PLAYLIST_CONTROL_FILE".old");
 
@@ -415,8 +434,59 @@ static int rotate_index(const struct playlist_info* playlist, int index)
 
 static void sync_control_unlocked(struct playlist_info* playlist)
 {
+    if (batch_mode && playlist == &current_playlist)
+        return;
     if (playlist->control_fd >= 0)
         fsync(playlist->control_fd);
+}
+
+static int batch_control_unlocked(struct playlist_info* playlist,
+                                  enum playlist_command command, int i1, int i2,
+                                  const char* s1, const char* s2, int *seekpos)
+{
+    char line[MAX_PATH * 2 + 32];
+    int head = 0, n;
+    switch (command)
+    {
+    case PLAYLIST_COMMAND_PLAYLIST:
+        n = snprintf(line, sizeof(line), "P:%d:%s:%s\n", i1, s1, s2);
+        break;
+    case PLAYLIST_COMMAND_ADD:
+    case PLAYLIST_COMMAND_QUEUE:
+        head = snprintf(line, sizeof(line), "%c:%d:%d:", command == PLAYLIST_COMMAND_ADD ? 'A' : 'Q', i1, i2);
+        n = head + snprintf(line + head, sizeof(line) - head, "%s\n", s1);
+        break;
+    case PLAYLIST_COMMAND_DELETE:
+        n = snprintf(line, sizeof(line), "D:%d\n", i1);
+        break;
+    case PLAYLIST_COMMAND_SHUFFLE:
+        n = snprintf(line, sizeof(line), "S:%d:%d\n", i1, i2);
+        break;
+    case PLAYLIST_COMMAND_UNSHUFFLE:
+        n = snprintf(line, sizeof(line), "U:%d\n", i1);
+        break;
+    case PLAYLIST_COMMAND_RESET:
+        n = snprintf(line, sizeof(line), "R\n");
+        break;
+    case PLAYLIST_COMMAND_FLAGS:
+        n = snprintf(line, sizeof(line), "F:%u:%u\n", i1, i2);
+        break;
+    default:
+        return -1;
+    }
+    if (n <= 0 || n >= (int)sizeof(line))
+        return -1;
+    if (batch_len + n > (int)sizeof(batch_buf))
+        batch_flush_unlocked(playlist);
+    if (batch_base < 0)
+        batch_base = lseek(playlist->control_fd, 0, SEEK_END);
+    if (batch_base < 0)
+        return -1;
+    if (seekpos)
+        *seekpos = batch_base + batch_len + head;
+    memcpy(batch_buf + batch_len, line, n);
+    batch_len += n;
+    return n;
 }
 
 static int update_control_unlocked(struct playlist_info* playlist,
@@ -426,6 +496,9 @@ static int update_control_unlocked(struct playlist_info* playlist,
     int fd = playlist->control_fd;
     int result;
 
+    if (batch_mode && playlist == &current_playlist)
+        return batch_control_unlocked(playlist, command, i1, i2, s1, s2, seekpos);
+    batch_flush_unlocked(playlist);
     if (lseek(fd, 0, SEEK_END) < 0)
         return -1;
 
@@ -1114,6 +1187,7 @@ static int get_track_filename(struct playlist_info* playlist, int index,
     {
         if (control_file)
         {
+            batch_flush_unlocked(playlist);
             fd = playlist->control_fd;
             utf8 = true;
         }

@@ -15,9 +15,11 @@
  * KIND, either express or implied.
  *
  ****************************************************************************/
+#include <stdio.h>
 #include <string.h>
 #include "file.h"
 #include "misc.h"
+#include "ata_idle_notify.h"
 #include "string-extra.h"
 #include "sleeve/library.h"
 
@@ -204,10 +206,26 @@ int lib_starred_count(void)
     return n;
 }
 
+static char fav_pending[2048];
+static int fav_len;
+
+/* Favorites changes are appended to the log once the disk next spins up, or before USB and power-off. */
+static void flush_favorites(void)
+{
+    int fd;
+    if (fav_len == 0)
+        return;
+    fd = open(FAVORITES_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        write(fd, fav_pending, fav_len);
+        close(fd);
+    }
+    fav_len = 0;
+}
+
 void lib_set_starred(int song, bool on)
 {
     char id[64];
-    int fd;
     if (on == lib_starred(song))
         return;
     if (on)
@@ -215,11 +233,10 @@ void lib_set_starred(int song, bool on)
     else
         songs[song].flags &= ~SONG_STARRED;
     song_id(song, id, sizeof(id));
-    fd = open(FAVORITES_LOG, O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd >= 0) {
-        fdprintf(fd, "%c%s\n", on ? '+' : '-', id);
-        close(fd);
-    }
+    if (fav_len + (int)strlen(id) + 2 >= (int)sizeof(fav_pending))
+        flush_favorites();
+    fav_len += snprintf(fav_pending + fav_len, sizeof(fav_pending) - fav_len, "%c%s\n", on ? '+' : '-', id);
+    register_storage_idle_func(flush_favorites);
 }
 
 bool lib_load(void)
@@ -227,6 +244,7 @@ bool lib_load(void)
     int fd, i;
     long size;
     const char *base;
+    flush_favorites();
     hdr = NULL;
     fd = open(SLEEVE_DIR "/library.bin", O_RDONLY);
     if (fd < 0)

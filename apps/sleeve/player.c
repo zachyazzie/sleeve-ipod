@@ -94,10 +94,6 @@ static void write_resume(bool with_queue)
     close(fd);
 }
 
-static void write_resume_head(void)
-{
-    write_resume(false);
-}
 
 static void take_snapshot(void)
 {
@@ -109,14 +105,26 @@ static void take_snapshot(void)
     snap.shuffled = shuffled;
 }
 
-/* Writes the queue now, or only the position once the disk next spins up for another reason. */
-void player_save(bool queue_too)
+static bool queue_dirty;
+
+static void flush_resume(void)
 {
     take_snapshot();
-    if (queue_too)
-        write_resume(true);
-    else
-        register_storage_idle_func(write_resume_head);
+    write_resume(queue_dirty);
+    queue_dirty = false;
+}
+
+/* Saved once the disk next spins up for another reason, so a click never waits for the hard drive. */
+void player_save(bool queue_too)
+{
+    queue_dirty |= queue_too;
+    register_storage_idle_func(flush_resume);
+}
+
+void player_flush(void)
+{
+    unregister_storage_idle_func(flush_resume, false);
+    flush_resume();
 }
 
 void player_resume_load(void)

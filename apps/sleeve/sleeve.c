@@ -1193,6 +1193,15 @@ static void play_and_show(int n, int start, bool shuffle, long now)
     push(V_NOW, 0, now);
 }
 
+/* Picking the song that's already playing opens Now Playing instead of starting it over. */
+static void pick_song(int n, int start, long now)
+{
+    if (player_active() && song_tmp[start] == player_song())
+        push(V_NOW, 0, now);
+    else
+        play_and_show(n, start, false, now);
+}
+
 static void select_item(long now)
 {
     struct view *v = &stack[depth - 1];
@@ -1229,7 +1238,7 @@ static void select_item(long now)
         n = v->count > MAX_SONGS ? MAX_SONGS : v->count;
         for (i = 0; i < n; i++)
             song_tmp[i] = lib_song_by_title(i);
-        play_and_show(n, v->sel, false, now);
+        pick_song(n, v->sel, now);
     } else if (v->kind == V_NOW && player_song() >= 0) {
         if (!np_opts) {
             np_opts = true;
@@ -1251,8 +1260,10 @@ static void select_item(long now)
             song_tmp[i] = coll_song(v, i);
         if (v->sel == 1)
             play_and_show(n, (int)(current_tick % n), true, now);
+        else if (v->sel >= 2)
+            pick_song(n, v->sel - 2, now);
         else
-            play_and_show(n, v->sel >= 2 ? v->sel - 2 : 0, false, now);
+            play_and_show(n, 0, false, now);
     }
 }
 
@@ -1459,6 +1470,7 @@ static void seek_step(int dir, long now)
 static void shut_down(void)
 {
     player_save(true);
+    call_storage_idle_notifys(true);
     gfx_fill(&frame, 0, 0, SCREEN_W, SCREEN_H, C_BLACK);
     lcd_bitmap(frame_buf, 0, 0, SCREEN_W, SCREEN_H);
     lcd_update();
@@ -1543,6 +1555,7 @@ static void usb_mode(void)
 {
     intptr_t seqnum = button_get_data();
     player_save(true);
+    player_flush();
     playlist_shutdown();
     call_storage_idle_notifys(true);
     draw_usb_screen();
@@ -1566,8 +1579,10 @@ static void handle(long btn, long now)
             usb_mode();
             return;
         }
-        if ((btn == SYS_POWEROFF || btn == SYS_REBOOT) && battery_level_safe())
+        if ((btn == SYS_POWEROFF || btn == SYS_REBOOT) && battery_level_safe()) {
             player_save(true);
+            call_storage_idle_notifys(true);
+        }
         default_event_handler(btn);
         return;
     }
